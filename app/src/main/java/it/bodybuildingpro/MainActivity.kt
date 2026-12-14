@@ -82,7 +82,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.4.2 — Premium black & gold; miniTV nativa con rendering GPU.
+// BODYBUILDING PRO 1.5 — Calendario, volume, cronometro allenamento, recupero automatico.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -99,7 +99,7 @@ private val muscleGroups = listOf("Tutti", "Petto", "Schiena", "Spalle", "Gambe"
 private const val DEFAULT_ROUTINE = "Panca piana|Petto|🏋️|4|8-10;Croci manubri|Petto|💪|3|12;Lat machine|Schiena|🦾|4|10;Rematore|Schiena|🏋️|3|10;Squat|Gambe|🦵|4|8-10;Leg press|Gambe|🦵|3|12;Shoulder press|Spalle|🏋️|3|10;Curl bilanciere|Bicipiti|💪|3|10;Push down|Tricipiti|💪|3|12;Crunch|Addominali|🔥|3|15"
 
 data class Exercise(val name: String, val muscle: String, val icon: String, val sets: Int = 3, val reps: String = "10-12")
-data class LogEntry(val exercise: String, val kg: String, val reps: String, val date: String)
+data class LogEntry(val exercise: String, val kg: String, val reps: String, val date: String, val group: String = "")
 
 private fun decodeExercises(raw: String): List<Exercise> =
     raw.split(";").filter { it.isNotBlank() }.mapNotNull {
@@ -187,6 +187,8 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
     LaunchedEffect(timerOpenRequest) { if (timerOpenRequest > 0) tab = 4 }
     LaunchedEffect(store) { store.checkpoint() }
     var selectedMuscle by remember { mutableStateOf("Tutti") }
+    var showAnalytics by remember { mutableStateOf(false) }
+    var lastAutoRestAt by remember { mutableLongStateOf(-10000L) }
     var preview by remember { mutableStateOf<ImportPreview?>(null) }
     var restoreRequested by remember { mutableStateOf<WorkoutData?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -244,6 +246,15 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
         RestTimerService.reset(ctx, seconds)
         onStartTimer()
     }
+    fun beginAutoRest(seconds: Int) {
+        // Never interrupt a current countdown or overwrite a paused recovery.
+        val snapshot = RestTimerState.snapshot
+        val now = SystemClock.elapsedRealtime()
+        if (snapshot.running || snapshot.paused || now - lastAutoRestAt < 1500L) return
+        lastAutoRestAt = now
+        RestTimerService.reset(ctx, seconds)
+        onStartTimer()
+    }
     fun clearPersonalData() {
         try {
             store.clearAll()
@@ -266,16 +277,19 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
         onSurfaceVariant = Muted, outline = Line, error = Red
     )) {
         Scaffold(containerColor = Black, topBar = { BrandHeader() },
-            bottomBar = { MainNavigation(tab, { tab = it }, timerRunning) }) { padding ->
+            bottomBar = { MainNavigation(tab, { tab = it; if (it == 3) showAnalytics = false }, timerRunning) }) { padding ->
             Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                 when (tab) {
-                    0 -> HomeScreen(activePlan.name, activePlan.day, history, timerRunning, remaining, { tab = it })
+                    0 -> HomeScreen(activePlan.name, activePlan.day, history, timerRunning, remaining, { tab = it; if (it == 3) showAnalytics = false },
+                        state.workoutClock, store.bootCount)
                     1 -> WorkoutPlansScreen(store, timerSnapshot,
                         onBrowse = { tab = 2 },
                         onPdf = { exportPdf(ctx, activePlan.name, exercises) },
                         onImport = { importLauncher.launch(arrayOf("*/*")) },
                         onBackup = { exportLauncher.launch("BODYBUILDING_PRO_backup_" + SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ITALY).format(Date()) + ".json") },
                         onStartRest = { beginRest(it) },
+                        onAutoRest = { beginAutoRest(it) },
+                        onViewCalendar = { showAnalytics = true; tab = 3 },
                         onOpenTimer = { tab = 4 },
                         onErase = { clearPersonalData() })
                     2 -> ExerciseScreen(catalog, exercises, selectedMuscle, { selectedMuscle = it }) { ex ->
@@ -284,7 +298,10 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
                             Toast.makeText(ctx, "Esercizio aggiunto alla scheda", Toast.LENGTH_SHORT).show()
                         } else Toast.makeText(ctx, "Esercizio già presente nella scheda", Toast.LENGTH_SHORT).show()
                     }
-                    3 -> ProgressScreen(allExercises, history) { ex, kg, reps ->
+                    3 -> if (showAnalytics) {
+                        androidx.activity.compose.BackHandler { showAnalytics = false }
+                        TrainingAnalyticsScreen(allExercises, history, state.completedWorkouts) { showAnalytics = false }
+                    } else ProgressScreen(allExercises, history, { showAnalytics = true }) { ex, kg, reps ->
                         store.log(ex, kg, reps)
                         Toast.makeText(ctx, "Risultato salvato", Toast.LENGTH_SHORT).show()
                     }
@@ -312,7 +329,8 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
                         Text("${loaded.history.size} risultati storici")
                         Text("Verranno conservati carichi, ripetizioni e stato delle serie. I dati della sezione dieta non vengono importati.", color = Muted, fontSize = 13.sp)
                         if (loaded.backup != null) {
-                            Text("Ripristina backup sostituisce esattamente i dati attuali. Aggiungi schede li mantiene e crea copie.", color = Muted, fontSize = 13.sp)
+                            Text("${loaded.backup.completedWorkouts.size} sessioni cronometrate nel backup", color = Gold, fontSize = 13.sp)
+                            Text("Ripristina backup sostituisce i dati attuali. Aggiungi schede li mantiene, crea copie e unisce le sessioni salvate.", color = Muted, fontSize = 13.sp)
                             GoldButton("Ripristina backup", Icons.Default.Refresh, { restoreRequested = loaded.backup; preview = null }, Modifier.fillMaxWidth())
                         }
                     }
@@ -329,7 +347,7 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
         }
         val backup = restoreRequested
         if (backup != null) AlertDialog(onDismissRequest = { restoreRequested = null }, title = { Text("Sostituire i dati attuali?") },
-            text = { Text("Il backup sostituirà tutte le schede, l’archivio personalizzato, lo stato delle serie e lo storico attualmente salvati. Se vuoi conservarli, annulla ed esporta prima un backup.") },
+            text = { Text("Il backup sostituirà tutte le schede, l’archivio personalizzato, lo stato delle serie, lo storico, le sessioni e le impostazioni attualmente salvati. Il cronometro eventualmente incluso sarà ripristinato in pausa. Se vuoi conservarli, annulla ed esporta prima un backup.") },
             confirmButton = { TextButton(onClick = {
                 restoreRequested = null
                 try {
@@ -470,7 +488,9 @@ private fun HomeScreen(
     history: List<LogEntry>,
     timerRunning: Boolean,
     remaining: Int,
-    navigate: (Int) -> Unit
+    navigate: (Int) -> Unit,
+    workoutClock: WorkoutClock?,
+    bootCount: Int
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -498,6 +518,22 @@ private fun HomeScreen(
                         Text("Apri scheda attiva", color = Black, fontWeight = FontWeight.Black, fontSize = 14.sp, modifier = Modifier.weight(1f))
                         Icon(Icons.Default.ArrowForward, null, tint = Black, modifier = Modifier.size(20.dp))
                     }
+                }
+            }
+        }
+        if (workoutClock != null) item {
+            val elapsed = workoutElapsed(workoutClock, bootCount)
+            Surface(onClick = { navigate(1) }, modifier = Modifier.fillMaxWidth(),
+                shape = Shape, color = Panel, border = BorderStroke(1.dp, Gold.copy(alpha = .5f))) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Icons.Default.Timer)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(if (workoutClock.running) "Allenamento in corso" else "Allenamento in pausa",
+                            color = White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(workoutClock.planName, color = Muted, fontSize = 11.sp, maxLines = 2)
+                    }
+                    Text(workoutTime(elapsed), color = Gold, fontWeight = FontWeight.Black, fontSize = 19.sp)
                 }
             }
         }
@@ -920,7 +956,7 @@ private fun DailyWeightChart(points: List<DailyWeight>) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProgressScreen(exercises: List<Exercise>, history: List<LogEntry>, save: (String, String, String) -> Unit) {
+private fun ProgressScreen(exercises: List<Exercise>, history: List<LogEntry>, onAnalytics: () -> Unit, save: (String, String, String) -> Unit) {
     // Include any exercise with historical entries, even if it has been
     // removed from a workout or is no longer present in the exercise archive.
     val names = remember(exercises, history) {
@@ -944,6 +980,20 @@ private fun ProgressScreen(exercises: List<Exercise>, history: List<LogEntry>, s
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { PageHeading("Progressi", "Seleziona un esercizio per seguirne l’andamento.") }
+        item {
+            Surface(onClick = onAnalytics, modifier = Modifier.fillMaxWidth(), shape = Shape,
+                color = Panel, border = BorderStroke(1.dp, Gold.copy(alpha = .5f))) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Icons.Default.DateRange)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Calendario e volume", color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("Allenamenti, durata e gruppi muscolari", color = Muted, fontSize = 12.sp)
+                    }
+                    Icon(Icons.Default.ChevronRight, null, tint = Gold)
+                }
+            }
+        }
         item {
             ProCard(Modifier.fillMaxWidth()) {
                 SectionHeading("Esercizio")
@@ -1499,7 +1549,57 @@ private data class WorkoutExercise(
     fun newSession() = copy(sets = sets.map { it.copy(done = false, logged = false) })
 }
 private data class WorkoutPlan(val id: String = newId(), val name: String, val day: String = "", val exercises: List<WorkoutExercise> = emptyList())
-private data class WorkoutData(val plans: List<WorkoutPlan>, val active: String, val catalog: List<WorkoutExercise>, val history: List<LogEntry>)
+private const val MAX_WORKOUT_MILLIS = 366L * 24L * 60L * 60L * 1000L
+
+// A completed session has a captured local calendar day and an actual elapsed
+// duration. Older result logs never acquire fabricated session durations.
+private data class CompletedWorkout(
+    val id: String,
+    val planName: String,
+    val day: String,
+    val startedAt: Long,
+    val endedAt: Long,
+    val elapsedMillis: Long
+)
+
+private data class WorkoutClock(
+    val id: String,
+    val planId: String,
+    val planName: String,
+    val day: String,
+    val startedAt: Long,
+    val elapsedMillis: Long = 0L,
+    val runningSinceWall: Long = 0L,
+    val runningSinceElapsed: Long = 0L,
+    val runningBootCount: Int = -1
+) {
+    val running: Boolean get() = runningSinceWall > 0L
+
+    fun elapsedAt(wall: Long, monotonic: Long, boot: Int): Long {
+        val base = elapsedMillis.coerceIn(0L, MAX_WORKOUT_MILLIS)
+        if (!running) return base
+        // Use the monotonic clock within the same boot (also counts sleep).
+        // Fall back to the persisted wall time after a reboot/unknown boot.
+        val delta = if (boot >= 0 && boot == runningBootCount && monotonic >= runningSinceElapsed) {
+            monotonic - runningSinceElapsed
+        } else (wall - runningSinceWall).coerceAtLeast(0L)
+        return base + delta.coerceIn(0L, MAX_WORKOUT_MILLIS - base)
+    }
+
+    fun pausedAt(wall: Long, monotonic: Long, boot: Int): WorkoutClock =
+        copy(elapsedMillis = elapsedAt(wall, monotonic, boot),
+            runningSinceWall = 0L, runningSinceElapsed = 0L, runningBootCount = -1)
+}
+
+private data class WorkoutData(
+    val plans: List<WorkoutPlan>,
+    val active: String,
+    val catalog: List<WorkoutExercise>,
+    val history: List<LogEntry>,
+    val completedWorkouts: List<CompletedWorkout> = emptyList(),
+    val workoutClock: WorkoutClock? = null,
+    val autoRest: Boolean = false
+)
 private data class ImportPreview(val plans: List<WorkoutPlan>, val history: List<LogEntry>, val extraCatalog: List<WorkoutExercise>, val backup: WorkoutData? = null)
 
 private fun fromBasic(ex: Exercise): WorkoutExercise {
@@ -1519,11 +1619,22 @@ private fun WorkoutExercise.json() = JSONObject().put("id", id).put("name", name
     .put("rest", rest).put("sets", WorkbookJsonArray(sets.map { it.json() }))
 private fun WorkoutPlan.json() = JSONObject().put("id", id).put("name", name).put("date", day)
     .put("exercises", WorkbookJsonArray(exercises.map { it.json() }))
-private fun LogEntry.json() = JSONObject().put("exercise", exercise).put("kg", kg).put("reps", reps).put("date", date)
+private fun LogEntry.json() = JSONObject().put("exercise", exercise).put("kg", kg).put("reps", reps).put("date", date).put("group", group)
+private fun CompletedWorkout.json() = JSONObject()
+    .put("id", id).put("planName", planName).put("day", day)
+    .put("startedAt", startedAt).put("endedAt", endedAt).put("elapsedMillis", elapsedMillis)
+private fun WorkoutClock.json() = JSONObject()
+    .put("id", id).put("planId", planId).put("planName", planName).put("day", day)
+    .put("startedAt", startedAt).put("elapsedMillis", elapsedMillis)
+    .put("runningSinceWall", runningSinceWall).put("runningSinceElapsed", runningSinceElapsed)
+    .put("runningBootCount", runningBootCount)
 private fun WorkoutData.json() = JSONObject().put("version", 13).put("active", active)
     .put("workouts", WorkbookJsonArray(plans.map { it.json() }))
     .put("catalog", WorkbookJsonArray(catalog.map { it.json() }))
     .put("historyEntries", WorkbookJsonArray(history.map { it.json() }))
+    .put("completedWorkouts", WorkbookJsonArray(completedWorkouts.map { it.json() }))
+    .put("workoutClock", workoutClock?.json() ?: JSONObject.NULL)
+    .put("autoRest", autoRest)
 
 private fun JSONArray.objects(max: Int): List<JSONObject> {
     require(length() <= max) { "File troppo grande o con troppi elementi" }
@@ -1592,7 +1703,44 @@ private fun decodeWorkoutPlan(o: JSONObject, preserveId: Boolean): WorkoutPlan {
     )
 }
 private fun decodeHistoryEntries(a: JSONArray): List<LogEntry> = a.objects(20000).map {
-    LogEntry(it.limited("exercise", 250), it.limited("kg", 100), it.limited("reps", 100), it.limited("date", 100))
+    LogEntry(it.limited("exercise", 250), it.limited("kg", 100), it.limited("reps", 100), it.limited("date", 100),
+        it.limited("group", 50))
+}
+
+private fun sessionDay(o: JSONObject): String {
+    val day = o.limited("day", 10)
+    require(runCatching { java.time.LocalDate.parse(day) }.isSuccess) { "Data sessione non valida" }
+    return day
+}
+private fun decodeCompletedWorkouts(root: JSONObject): List<CompletedWorkout> =
+    (root.optJSONArray("completedWorkouts") ?: JSONArray()).objects(20000).map { o ->
+        val id = o.limited("id", 120)
+        val name = o.limited("planName", 250)
+        val start = o.optLong("startedAt", 0L)
+        val end = o.optLong("endedAt", 0L)
+        val elapsed = o.optLong("elapsedMillis", -1L)
+        require(id.isNotBlank() && name.isNotBlank() && start > 0L && end > 0L &&
+            elapsed in 0L..MAX_WORKOUT_MILLIS) { "Sessione non valida" }
+        CompletedWorkout(id, name, sessionDay(o), start, end, elapsed)
+    }.distinctBy { it.id }
+
+private fun decodeWorkoutClock(root: JSONObject, portable: Boolean): WorkoutClock? {
+    val o = root.optJSONObject("workoutClock") ?: return null
+    val id = o.limited("id", 120)
+    val planId = o.limited("planId", 250)
+    val name = o.limited("planName", 250)
+    val startedAt = o.optLong("startedAt", 0L)
+    val elapsed = o.optLong("elapsedMillis", -1L)
+    require(id.isNotBlank() && name.isNotBlank() && startedAt > 0L &&
+        elapsed in 0L..MAX_WORKOUT_MILLIS) { "Cronometro non valido" }
+    val clock = WorkoutClock(id, planId, name, sessionDay(o), startedAt, elapsed,
+        o.optLong("runningSinceWall", 0L).coerceAtLeast(0L),
+        o.optLong("runningSinceElapsed", 0L).coerceAtLeast(0L),
+        o.optInt("runningBootCount", -1))
+    // Backups are portable snapshots. Never restart someone else's live timer
+    // or compare their monotonic clock against the current phone's boot.
+    return if (portable) clock.copy(runningSinceWall = 0L, runningSinceElapsed = 0L, runningBootCount = -1)
+        else clock
 }
 
 private fun parseWorkoutImport(raw: String): ImportPreview {
@@ -1606,7 +1754,8 @@ private fun parseWorkoutImport(raw: String): ImportPreview {
         }
         val archived = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
         val history = decodeHistoryEntries(root.getJSONArray("historyEntries"))
-        val restored = WorkoutData(restoredPlans, root.stringValue("active", restoredPlans.first().id), archived, history)
+        val restored = WorkoutData(restoredPlans, root.stringValue("active", restoredPlans.first().id), archived, history,
+            decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = true), root.optBoolean("autoRest", false))
         return ImportPreview(restoredPlans, history, archived, restored)
     }
     val plans = root.getJSONArray("workouts").objects(100).map { decodeWorkoutPlan(it, false) }
@@ -1627,7 +1776,8 @@ private fun parseWorkoutImport(raw: String): ImportPreview {
                     val weight = row.limited("weight", 50)
                     val reps = row.limited("reps", 50)
                     add(LogEntry(name, if (weight.isBlank()) "—" else "$weight kg",
-                        if (reps.isBlank()) "" else "$reps reps", row.limited("date", 100)))
+                        if (reps.isBlank()) "" else "$reps reps", row.limited("date", 100),
+                        byName[normalizedName(name)]?.group.orEmpty()))
                 }
                 require(size <= 20000) { "Storico troppo grande" }
             }
@@ -1656,7 +1806,11 @@ private fun readWorkoutFile(ctx: Context, uri: android.net.Uri): ImportPreview {
 
 private class WorkoutStore(context: Context) {
     private val prefs = context.getSharedPreferences("bbpro", Context.MODE_PRIVATE)
+    // Keep the existing preference key and compatible JSON version.
     private val key = "workout_data_v13"
+    val bootCount: Int = runCatching {
+        android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
     var data by mutableStateOf(load())
         private set
     val active: WorkoutPlan get() = data.plans.firstOrNull { it.id == data.active } ?: data.plans.first()
@@ -1669,7 +1823,8 @@ private class WorkoutStore(context: Context) {
                 require(plans.isNotEmpty())
                 val catalog = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
                 return WorkoutData(plans, root.stringValue("active", plans.first().id), catalog,
-                    decodeHistoryEntries(root.getJSONArray("historyEntries")))
+                    decodeHistoryEntries(root.getJSONArray("historyEntries")),
+                    decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = false), root.optBoolean("autoRest", false))
             } catch (_: Exception) {
                 // Keep a copy of a damaged state rather than silently deleting it.
                 prefs.edit().putString("workout_data_v13_recovery", saved).apply()
@@ -1711,6 +1866,7 @@ private class WorkoutStore(context: Context) {
         save(data.copy(plans = remaining, active = remaining.first().id))
     }
     fun newSession() {
+        if (data.workoutClock != null) return
         replacePlan(active.copy(exercises = active.exercises.map { it.newSession() }))
     }
     fun addExercise(exercise: Exercise): Boolean {
@@ -1744,23 +1900,63 @@ private class WorkoutStore(context: Context) {
     fun updateSet(id: String, index: Int, change: (WorkoutSet) -> WorkoutSet) {
         editExercise(id) { e -> e.copy(sets = e.sets.mapIndexed { i, row -> if (i == index) change(row) else row }) }
     }
-    fun finishSet(id: String, index: Int, checked: Boolean) {
+    // True only on first confirmed registration, not on re-checks or imports.
+    fun finishSet(id: String, index: Int, checked: Boolean): Boolean {
         val p = active
-        val e = p.exercises.firstOrNull { it.id == id } ?: return
-        val old = e.sets.getOrNull(index) ?: return
-        if (checked && old.reps.isBlank()) return
+        val e = p.exercises.firstOrNull { it.id == id } ?: return false
+        val old = e.sets.getOrNull(index) ?: return false
+        if (checked == old.done || (checked && old.reps.isBlank())) return false
         val shouldLog = checked && !old.logged
         val row = old.copy(done = checked, logged = old.logged || checked)
         val nextPlan = p.copy(exercises = p.exercises.map { if (it.id == id) it.copy(sets = it.sets.mapIndexed { i, r -> if (i == index) row else r }) else it })
-        val updatedHistory = if (shouldLog) data.history + makeLog(e.name, old.weight, old.reps) else data.history
+        val updatedHistory = if (shouldLog) data.history + makeLog(e.name, old.weight, old.reps, e.group) else data.history
         save(data.copy(plans = data.plans.map { if (it.id == p.id) nextPlan else it }, history = updatedHistory))
+        return shouldLog
     }
-    private fun makeLog(name: String, weight: String, reps: String): LogEntry {
+    private fun makeLog(name: String, weight: String, reps: String, group: String): LogEntry {
         val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date())
-        return LogEntry(name, if (weight.isBlank()) "—" else "${weight.trim()} kg", "${reps.trim()} reps", date)
+        return LogEntry(name, if (weight.isBlank()) "—" else "${weight.trim()} kg", "${reps.trim()} reps", date, group)
     }
     fun log(name: String, weight: String, reps: String) {
-        save(data.copy(history = data.history + makeLog(name, weight, reps)))
+        val group = (data.plans.flatMap { it.exercises } + data.catalog)
+            .firstOrNull { normalizedName(it.name) == normalizedName(name) }?.group
+            ?: inferMuscle(name).group
+        save(data.copy(history = data.history + makeLog(name, weight, reps, group)))
+    }
+    fun setAutoRest(enabled: Boolean) {
+        if (enabled != data.autoRest) save(data.copy(autoRest = enabled))
+    }
+
+    fun startWorkout() {
+        if (data.workoutClock != null) return
+        val now = System.currentTimeMillis()
+        val plan = active
+        val clock = WorkoutClock(newId(), plan.id, plan.name, java.time.LocalDate.now().toString(), now,
+            runningSinceWall = now, runningSinceElapsed = SystemClock.elapsedRealtime(), runningBootCount = bootCount)
+        save(data.copy(workoutClock = clock))
+    }
+
+    fun pauseWorkout() {
+        val clock = data.workoutClock ?: return
+        if (!clock.running) return
+        save(data.copy(workoutClock = clock.pausedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount)))
+    }
+
+    fun resumeWorkout() {
+        val clock = data.workoutClock ?: return
+        if (clock.running) return
+        save(data.copy(workoutClock = clock.copy(runningSinceWall = System.currentTimeMillis(),
+            runningSinceElapsed = SystemClock.elapsedRealtime(), runningBootCount = bootCount)))
+    }
+
+    fun finishWorkout() {
+        val clock = data.workoutClock ?: return
+        val now = System.currentTimeMillis()
+        val record = CompletedWorkout(clock.id, clock.planName, clock.day, clock.startedAt, now,
+            clock.elapsedAt(now, SystemClock.elapsedRealtime(), bootCount))
+        val completed = (data.completedWorkouts + record).distinctBy { it.id }
+        require(completed.size <= 20000) { "Troppe sessioni salvate" }
+        save(data.copy(completedWorkouts = completed, workoutClock = null))
     }
     fun import(preview: ImportPreview) {
         // Each confirmed import adds independently editable copies. The old
@@ -1772,13 +1968,20 @@ private class WorkoutStore(context: Context) {
             listOf(normalizedName(it.exercise), it.kg, it.reps, it.date)
         }.sortedBy { logDateMillis(it.date) }
         require(history.size <= 20000) { "Storico troppo grande" }
+        val completed = (data.completedWorkouts + preview.backup?.completedWorkouts.orEmpty()).distinctBy { it.id }
+        require(completed.size <= 20000) { "Troppe sessioni salvate" }
+        // Adding a backup keeps the current running/paused session and settings.
         save(data.copy(plans = data.plans + added, active = added.first().id,
-            catalog = (templates + data.catalog).uniqueNames(), history = history))
+            catalog = (templates + data.catalog).uniqueNames(), history = history, completedWorkouts = completed))
     }
-    fun exportText(): String = data.json().toString(2)
+    fun exportText(): String {
+        val clock = data.workoutClock?.pausedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount)
+        return data.copy(workoutClock = clock).json().toString(2)
+    }
     fun restore(backup: WorkoutData) {
         val activeId = backup.active.takeIf { id -> backup.plans.any { it.id == id } } ?: backup.plans.first().id
-        val next = backup.copy(active = activeId)
+        val next = backup.copy(active = activeId, workoutClock = backup.workoutClock?.copy(
+            runningSinceWall = 0L, runningSinceElapsed = 0L, runningBootCount = -1))
         val ok = prefs.edit().remove("routines").remove("routine_name").remove("logs")
             .remove("exercise_catalog").remove("workout_data_v13_recovery").putString(key, next.json().toString()).commit()
         check(ok) { "Impossibile salvare il backup nel telefono" }
@@ -1847,7 +2050,8 @@ private fun PlanNameDialog(initialName: String, initialDay: String, isNew: Boole
 private fun WorkoutPlansScreen(
     store: WorkoutStore, timer: RestSnapshot, onBrowse: () -> Unit,
     onPdf: () -> Unit, onImport: () -> Unit, onBackup: () -> Unit,
-    onStartRest: (Int) -> Unit, onOpenTimer: () -> Unit, onErase: () -> Unit
+    onStartRest: (Int) -> Unit, onAutoRest: (Int) -> Unit, onViewCalendar: () -> Unit,
+    onOpenTimer: () -> Unit, onErase: () -> Unit
 ) {
     val state = store.data
     val plan = store.active
@@ -1905,15 +2109,19 @@ private fun WorkoutPlansScreen(
                     IconButton(onClick = { deletePlan = true }) { Icon(Icons.Default.Delete, "Elimina scheda", tint = Muted) }
                 }
                 if (total > 0) {
-                    OutlinedButton(onClick = { resetSession = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                    OutlinedButton(onClick = { resetSession = true }, enabled = state.workoutClock == null,
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                         Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Nuova sessione")
                     }
+                    if (state.workoutClock != null) Text("Termina l’allenamento cronometrato prima di azzerare le serie.", color = Muted, fontSize = 11.sp)
                     TextButton(onClick = onPdf, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.PictureAsPdf, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Esporta scheda in PDF")
                     }
                 }
             }
         }
+        item { WorkoutClockCard(store, onViewCalendar) }
+        item { AutoRestCard(state.autoRest, store::setAutoRest) }
         if (timer.running || timer.paused) item {
             Surface(onClick = onOpenTimer, color = Gold.copy(alpha = .12f), shape = RoundedCornerShape(15.dp), modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1935,7 +2143,10 @@ private fun WorkoutPlansScreen(
         items(plan.exercises, key = { it.id }) { ex ->
             DetailedExerciseCard(ex, timer.running, { onStartRest(ex.rest) },
                 onSetEdit = { i, change -> store.updateSet(ex.id, i, change) },
-                onMark = { i, done -> store.finishSet(ex.id, i, done) },
+                onMark = { i, done ->
+                    val newlyRecorded = store.finishSet(ex.id, i, done)
+                    if (newlyRecorded && store.data.autoRest) onAutoRest(ex.rest)
+                },
                 onAddSet = { store.editExercise(ex.id) { e -> if (e.sets.size >= 100) e else e.copy(sets = e.sets + WorkoutSet()) } },
                 onRemoveSet = { i -> store.editExercise(ex.id) { e -> if (e.sets.size <= 1) e else e.copy(sets = e.sets.filterIndexed { k, _ -> k != i }) } },
                 onMove = { d -> store.moveExercise(ex.id, d) },
@@ -1969,10 +2180,18 @@ private fun WorkoutPlansScreen(
         text = { Text("La scheda e le serie correnti vengono rimosse. Gli esercizi nell’archivio e i risultati già registrati restano disponibili.") },
         confirmButton = { TextButton(onClick = { store.deletePlan(); deletePlan = false }) { Text("Elimina", color = Red) } },
         dismissButton = { TextButton(onClick = { deletePlan = false }) { Text("Annulla") } })
-    if (settings) AlertDialog(onDismissRequest = { settings = false }, title = { Text("Backup e dati") },
+    if (settings) AlertDialog(onDismissRequest = { settings = false }, title = { Text("Impostazioni e dati") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Conserva il backup in una cartella o un servizio esterno al telefono. Potrai recuperarlo dopo una reinstallazione.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Recupero automatico", color = White, fontWeight = FontWeight.Bold)
+                        Text("Avvia alla registrazione della serie", color = Muted, fontSize = 12.sp)
+                    }
+                    Switch(checked = state.autoRest, onCheckedChange = store::setAutoRest)
+                }
+                Separator()
+                Text("Conserva il backup in una cartella o un servizio esterno al telefono. Include anche sessioni, durata e impostazione del recupero automatico.")
                 GoldButton("Esporta backup JSON", Icons.Default.Check, { settings = false; onBackup() }, Modifier.fillMaxWidth())
                 OutlinedButton(onClick = { settings = false; onImport() }, modifier = Modifier.fillMaxWidth()) { Text("Importa / ripristina JSON") }
                 Separator()
@@ -1987,7 +2206,7 @@ private fun WorkoutPlansScreen(
         AlertDialog(onDismissRequest = { erase = false }, title = { Text("Ripristinare l’app?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Cancella definitivamente tutte le schede e gli esercizi personalizzati, i carichi, le serie e lo storico salvati nell’app. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
+                    Text("Cancella definitivamente tutte le schede, gli esercizi personalizzati, i carichi, le serie, lo storico, le sessioni e il cronometro salvati nell’app. Il recupero automatico torna disattivato. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = accept, onCheckedChange = { accept = it })
                         Text("Ho un backup o accetto di perdere i dati.", modifier = Modifier.weight(1f))
@@ -2112,6 +2331,327 @@ private fun DetailedExerciseCard(
         text = { Text("Il risultato già registrato resta nello storico.") },
         confirmButton = { TextButton(onClick = { removeSet?.let(onRemoveSet); removeSet = null }) { Text("Rimuovi", color = Red) } },
         dismissButton = { TextButton(onClick = { removeSet = null }) { Text("Annulla") } })
+}
+
+// --- Version 1.5: workout duration and training analytics ---
+private fun workoutTime(milliseconds: Long): String {
+    val seconds = milliseconds.coerceAtLeast(0L) / 1000L
+    return String.format(Locale.ITALY, "%02d:%02d:%02d", seconds / 3600L, (seconds / 60L) % 60L, seconds % 60L)
+}
+
+@Composable
+private fun workoutElapsed(clock: WorkoutClock?, bootCount: Int): Long {
+    var elapsed by remember(clock, bootCount) {
+        mutableLongStateOf(clock?.elapsedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount) ?: 0L)
+    }
+    LaunchedEffect(clock, bootCount) {
+        if (clock != null && clock.running) {
+            while (true) {
+                elapsed = clock.elapsedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount)
+                kotlinx.coroutines.delay(500L)
+            }
+        }
+    }
+    return elapsed
+}
+
+@Composable
+private fun WorkoutClockCard(store: WorkoutStore, onFinish: () -> Unit) {
+    val clock = store.data.workoutClock
+    val elapsed = workoutElapsed(clock, store.bootCount)
+    val ctx = LocalContext.current
+    var confirmEnd by remember(clock?.id) { mutableStateOf(false) }
+    ProCard(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconTile(Icons.Default.Timer)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Durata allenamento", color = White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Text(when {
+                    clock == null -> "Cronometro non avviato"
+                    clock.running -> "In corso · ${clock.planName}"
+                    else -> "In pausa · ${clock.planName}"
+                }, color = if (clock?.running == true) Gold else Muted, fontSize = 12.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Text(workoutTime(elapsed), color = Gold, fontWeight = FontWeight.Black, fontSize = 38.sp,
+            modifier = Modifier.align(Alignment.CenterHorizontally))
+        if (clock == null) {
+            GoldButton("Avvia allenamento", Icons.Default.PlayArrow, store::startWorkout, Modifier.fillMaxWidth())
+            Text("Avvia il cronometro senza azzerare le serie. Per una scheda nuova usa prima Nuova sessione.",
+                color = Muted, fontSize = 11.sp)
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GoldButton(if (clock.running) "Pausa" else "Riprendi",
+                    if (clock.running) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    { if (clock.running) store.pauseWorkout() else store.resumeWorkout() },
+                    Modifier.weight(1f))
+                OutlinedButton(onClick = { confirmEnd = true },
+                    modifier = Modifier.weight(1f).heightIn(min = 52.dp), shape = RoundedCornerShape(13.dp)) {
+                    Icon(Icons.Default.Check, null, tint = Gold, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Termina")
+                }
+            }
+            Text("Il cronometro include i recuperi e continua anche se esci dalla schermata.", color = Muted, fontSize = 11.sp)
+        }
+    }
+    if (confirmEnd && clock != null) AlertDialog(
+        onDismissRequest = { confirmEnd = false },
+        title = { Text("Terminare l’allenamento?") },
+        text = { Text("La durata effettiva di ${clock.planName} verrà salvata nel calendario. Le serie e i risultati già registrati restano invariati.") },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmEnd = false
+                runCatching { store.finishWorkout() }
+                    .onSuccess {
+                        Toast.makeText(ctx, "Allenamento salvato nel calendario", Toast.LENGTH_SHORT).show()
+                        onFinish()
+                    }
+                    .onFailure { Toast.makeText(ctx, "Impossibile salvare la sessione", Toast.LENGTH_LONG).show() }
+            }) { Text("Termina e salva") }
+        },
+        dismissButton = { TextButton(onClick = { confirmEnd = false }) { Text("Continua") } }
+    )
+}
+
+@Composable
+private fun AutoRestCard(enabled: Boolean, onChange: (Boolean) -> Unit) {
+    ProCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Recupero automatico", color = White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("Avvia il recupero dell’esercizio quando registri una nuova serie.", color = Muted, fontSize = 12.sp)
+            }
+            Spacer(Modifier.width(10.dp))
+            Switch(checked = enabled, onCheckedChange = onChange,
+                modifier = Modifier.semantics { contentDescription = "Recupero automatico" })
+        }
+        if (enabled) Text("Non sostituisce un recupero già in corso o in pausa. Non parte se correggi una spunta già registrata.",
+            color = Muted, fontSize = 11.sp)
+    }
+}
+
+private data class DatedTrainingResult(
+    val day: java.time.LocalDate,
+    val group: String,
+    val volume: Double?
+)
+private data class GroupVolume(val group: String, val volume: Double, val count: Int)
+
+// Only one numeric load and one whole rep count count toward training
+// tonnage. Duration, compound strings and unknown weights remain as results,
+// but aren't guessed or multiplied by arbitrary factors.
+private fun volumeReps(raw: String): Int? =
+    raw.trim().replace(Regex("""\s*(?:reps?|rip\.?|ripetizioni)\s*$""", RegexOption.IGNORE_CASE), "")
+        .trim().toIntOrNull()?.takeIf { it > 0 }
+
+private fun trainingResult(entry: LogEntry, groupByName: Map<String, String>): DatedTrainingResult? {
+    val day = progressDay(entry.date) ?: return null
+    val group = entry.group.takeIf { it in muscleGroups.drop(1) }
+        ?: groupByName[normalizedName(entry.exercise)]?.takeIf { it in muscleGroups.drop(1) }
+        ?: inferMuscle(entry.exercise).group
+    val kg = progressWeight(entry.kg)
+    val reps = volumeReps(entry.reps)
+    val volume = if (kg != null && reps != null) (kg * reps.toDouble()).takeIf { it.isFinite() && it <= 1e15 } else null
+    return DatedTrainingResult(day, group, volume)
+}
+
+private fun volumeGroups(results: List<DatedTrainingResult>): List<GroupVolume> =
+    results.filter { it.volume != null }.groupBy { it.group }.map { (name, rows) ->
+        GroupVolume(name, rows.sumOf { it.volume ?: 0.0 }, rows.size)
+    }.sortedWith(compareByDescending<GroupVolume> { it.volume }.thenBy { it.group })
+
+private fun volumeLabel(value: Double): String = java.text.NumberFormat.getNumberInstance(Locale.ITALY).apply {
+    maximumFractionDigits = 2
+    minimumFractionDigits = 0
+}.format(value) + " kg"
+
+@Composable
+private fun TrainingAnalyticsScreen(
+    exercises: List<Exercise>,
+    history: List<LogEntry>,
+    sessions: List<CompletedWorkout>,
+    onBack: () -> Unit
+) {
+    val today = java.time.LocalDate.now()
+    val entries = remember(exercises, history) {
+        val groups = exercises.associate { normalizedName(it.name) to it.muscle }
+        history.mapNotNull { trainingResult(it, groups) }
+    }
+    val resultsByDay = remember(entries) { entries.groupBy { it.day } }
+    val sessionsByDay = remember(sessions) {
+        sessions.mapNotNull { record ->
+            runCatching { java.time.LocalDate.parse(record.day) }.getOrNull()?.let { it to record }
+        }.groupBy({ it.first }, { it.second })
+    }
+    var month by remember { mutableStateOf(java.time.YearMonth.from(today)) }
+    var selectedDay by remember { mutableStateOf(today) }
+    var allTime by remember { mutableStateOf(false) }
+    val monthlyResults = remember(entries, month) { entries.filter { java.time.YearMonth.from(it.day) == month } }
+    val monthlySessions = remember(sessionsByDay, month) { sessionsByDay.filterKeys { java.time.YearMonth.from(it) == month } }
+    val recordedDays = monthlyResults.map { it.day }.toSet()
+    val workoutDays = recordedDays + monthlySessions.keys
+    val countSessions = monthlySessions.values.sumOf { it.size }
+    val sessionMillis = monthlySessions.values.flatten().sumOf { it.elapsedMillis }
+    val scopeResults = if (allTime) entries else monthlyResults
+    val groups = remember(scopeResults) { volumeGroups(scopeResults) }
+    val dayRows = resultsByDay[selectedDay].orEmpty()
+    val daySessions = sessionsByDay[selectedDay].orEmpty().sortedBy { it.startedAt }
+    val monthFormat = java.time.format.DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ITALY)
+    val dayFormat = java.time.format.DateTimeFormatter.ofPattern("EEEE d MMMM yyyy", Locale.ITALY)
+    val latestMonth = (resultsByDay.keys + sessionsByDay.keys)
+        .maxOrNull()?.let { maxOf(java.time.YearMonth.from(it), java.time.YearMonth.from(today)) }
+        ?: java.time.YearMonth.from(today)
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            TextButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(5.dp)); Text("Progressi")
+            }
+            PageHeading("Calendario e volume", "Allenamenti, durata e carico totale registrato.")
+        }
+        item {
+            ProCard(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(enabled = month.year > 1900 || month.monthValue > 1,
+                        onClick = {
+                            month = month.minusMonths(1)
+                            selectedDay = month.atDay(1)
+                        }) { Icon(Icons.Default.ChevronLeft, "Mese precedente", tint = Gold) }
+                    Text(month.format(monthFormat).replaceFirstChar { it.titlecase(Locale.ITALY) },
+                        color = White, fontWeight = FontWeight.Bold, fontSize = 19.sp,
+                        modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    IconButton(enabled = month < latestMonth, onClick = {
+                        month = month.plusMonths(1)
+                        selectedDay = if (month == java.time.YearMonth.from(today)) today else month.atDay(1)
+                    }) { Icon(Icons.Default.ChevronRight, "Mese successivo", tint = Gold) }
+                }
+                if (month != java.time.YearMonth.from(today)) {
+                    TextButton(onClick = { month = java.time.YearMonth.from(today); selectedDay = today },
+                        modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Torna a oggi") }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    listOf("Lu", "Ma", "Me", "Gi", "Ve", "Sa", "Do").forEach { day ->
+                        Text(day, color = Muted, fontSize = 11.sp,
+                            modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    }
+                }
+                val offset = month.atDay(1).dayOfWeek.value - 1
+                val weeks = (offset + month.lengthOfMonth() + 6) / 7
+                repeat(weeks) { week ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        repeat(7) { dayOfWeek ->
+                            val number = week * 7 + dayOfWeek - offset + 1
+                            if (number !in 1..month.lengthOfMonth()) {
+                                Spacer(Modifier.weight(1f).height(42.dp))
+                            } else {
+                                val date = month.atDay(number)
+                                val logged = resultsByDay[date].orEmpty().isNotEmpty()
+                                val timed = sessionsByDay[date].orEmpty().isNotEmpty()
+                                val selected = date == selectedDay
+                                Surface(onClick = { selectedDay = date },
+                                    modifier = Modifier.weight(1f).height(42.dp)
+                                        .semantics { contentDescription = "${date.format(dayFormat)}${if (logged) ", risultati registrati" else ""}${if (timed) ", allenamento cronometrato" else ""}" },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) Gold else if (logged || timed) Gold.copy(alpha = .11f) else PanelLight,
+                                    border = BorderStroke(1.dp, if (selected || date == today) Gold else Color.Transparent)) {
+                                    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center) {
+                                        Text(number.toString(), color = if (selected) Black else White,
+                                            fontWeight = if (logged || timed || selected) FontWeight.Bold else FontWeight.Normal,
+                                            fontSize = 13.sp)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            modifier = Modifier.height(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            if (logged) Box(Modifier.size(5.dp).background(if (selected) Black else Gold, CircleShape))
+                                            if (timed) Box(Modifier.size(5.dp).background(if (selected) Black.copy(alpha = .55f) else White, CircleShape))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(Modifier.size(7.dp).background(Gold, CircleShape))
+                    Text("Risultati", color = Muted, fontSize = 11.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.size(7.dp).background(White, CircleShape))
+                    Text("Sessione cronometrata", color = Muted, fontSize = 11.sp)
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Metric("Giorni attivi nel mese", workoutDays.size.toString(), Modifier.weight(1f))
+                Metric("Sessioni cronometrate", countSessions.toString(), Modifier.weight(1f))
+            }
+        }
+        item {
+            ProCard(Modifier.fillMaxWidth()) {
+                SectionHeading(selectedDay.format(dayFormat).replaceFirstChar { it.titlecase(Locale.ITALY) })
+                if (dayRows.isEmpty() && daySessions.isEmpty()) {
+                    Text("Nessun risultato o sessione registrata.", color = Muted, fontSize = 13.sp)
+                } else {
+                    Text("${dayRows.size} risultati registrati · Volume ${if (dayRows.any { it.volume != null }) volumeLabel(dayRows.sumOf { it.volume ?: 0.0 }) else "—"}",
+                        color = Gold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    daySessions.forEach { record ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Default.FitnessCenter, null, tint = Gold, modifier = Modifier.size(20.dp))
+                            Text(record.planName, modifier = Modifier.weight(1f), color = White, fontSize = 13.sp)
+                            Text(workoutTime(record.elapsedMillis), color = Gold, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
+                    if (daySessions.isEmpty()) Text("Nessuna durata registrata per questa giornata.", color = Muted, fontSize = 11.sp)
+                }
+            }
+        }
+        if (countSessions > 0) item {
+            ProCard(Modifier.fillMaxWidth()) {
+                Text("Durata totale del mese", color = Muted, fontSize = 12.sp)
+                Text(workoutTime(sessionMillis), color = Gold, fontSize = 27.sp, fontWeight = FontWeight.Black)
+            }
+        }
+        item {
+            ProCard(Modifier.fillMaxWidth()) {
+                SectionHeading("Volume per gruppo muscolare")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !allTime, onClick = { allTime = false },
+                        modifier = Modifier.weight(1f), label = { Text("Nel mese") })
+                    FilterChip(selected = allTime, onClick = { allTime = true },
+                        modifier = Modifier.weight(1f), label = { Text("Tutto lo storico") })
+                }
+                val totalVolume = groups.sumOf { it.volume }
+                val maxVolume = groups.maxOfOrNull { it.volume }?.coerceAtLeast(1.0) ?: 1.0
+                Text(if (groups.isEmpty()) "—" else volumeLabel(totalVolume), color = Gold, fontSize = 30.sp, fontWeight = FontWeight.Black)
+                Text("Carico registrato × ripetizioni", color = Muted, fontSize = 12.sp)
+                if (groups.isEmpty()) {
+                    Text("Non ci sono ancora risultati con carico e ripetizioni numerici per questo periodo.", color = Muted, fontSize = 13.sp)
+                } else groups.forEach { group ->
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(group.group, color = White, fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                                modifier = Modifier.weight(1f))
+                            Text(volumeLabel(group.volume), color = Gold, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                        LinearProgressIndicator(progress = (group.volume / maxVolume).toFloat().coerceIn(0f, 1f),
+                            modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape), color = Gold, trackColor = Line)
+                        Text("${group.count} risultati con valori numerici", color = Muted, fontSize = 11.sp)
+                    }
+                }
+                val skipped = scopeResults.count { it.volume == null }
+                if (skipped > 0) Text("$skipped risultati senza carico o ripetizioni numerici singoli esclusi dal volume.", color = Muted, fontSize = 11.sp)
+                if (history.size > entries.size) Text("${history.size - entries.size} risultati senza data valida non inclusi nel calendario o volume.", color = Muted, fontSize = 11.sp)
+                Text("Ogni risultato è attribuito al gruppo principale. Il carico inserito non viene raddoppiato per manubri o esercizi unilaterali.",
+                    color = Muted, fontSize = 11.sp)
+            }
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
 }
 
 // Native video overlay: the WebView lives directly in the Activity's hardware
