@@ -69,6 +69,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -82,7 +85,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.3 — Premium black & gold.
+// BODYBUILDING PRO 1.4 — Premium black & gold.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -267,7 +270,7 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
             bottomBar = { MainNavigation(tab, { tab = it }, timerRunning) }) { padding ->
             Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                 when (tab) {
-                    0 -> HomeScreen(activePlan.name, exercises, history, timerRunning, remaining, { tab = it })
+                    0 -> HomeScreen(activePlan.name, activePlan.day, history, timerRunning, remaining, { tab = it })
                     1 -> WorkoutPlansScreen(store, timerSnapshot,
                         onBrowse = { tab = 2 },
                         onPdf = { exportPdf(ctx, activePlan.name, exercises) },
@@ -464,7 +467,7 @@ private fun IconTile(icon: ImageVector, modifier: Modifier = Modifier) {
 @Composable
 private fun HomeScreen(
     routineName: String,
-    exercises: List<Exercise>,
+    routineDay: String,
     history: List<LogEntry>,
     timerRunning: Boolean,
     remaining: Int,
@@ -472,77 +475,59 @@ private fun HomeScreen(
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        item { PageHeading("Il tuo allenamento", "Scheda, carichi e recuperi in un unico posto.") }
         item {
-            Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
-                    .background(Brush.linearGradient(listOf(Color(0xFF332A19), Color(0xFF1D1D1A), Panel)))
-                    .border(1.dp, Gold.copy(alpha = 0.35f), RoundedCornerShape(22.dp)).padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconTile(Icons.Default.FitnessCenter)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("SCHEDA ATTIVA", color = Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                        Text(routineName.ifBlank { "La tua scheda" }, color = White, fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold, lineHeight = 26.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                Text("${exercises.size} esercizi  •  ${exercises.sumOf { it.sets }} serie", color = Muted, fontSize = 14.sp)
-                GoldButton("Apri scheda", Icons.Default.ArrowForward, { navigate(1) }, Modifier.fillMaxWidth())
-            }
-        }
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatCard("Esercizi", exercises.size.toString(), Icons.Default.FitnessCenter, Modifier.weight(1f))
-                StatCard("Risultati", history.size.toString(), Icons.Default.ShowChart, Modifier.weight(1f))
-            }
-        }
-        if (timerRunning) {
-            item {
-                ProCard(Modifier.fillMaxWidth().clickable { navigate(4) }) {
+            // One prominent, direct entry into the already selected plan.
+            Surface(onClick = { navigate(1) }, modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp), color = Panel, border = BorderStroke(1.dp, Gold.copy(alpha = .45f))) {
+                Column(Modifier.background(Brush.linearGradient(listOf(Color(0xFF332A19), Color(0xFF1D1D1A), Panel))).padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(13.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconTile(Icons.Default.Timer)
+                        IconTile(Icons.Default.FitnessCenter)
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("Recupero in corso", color = White, fontWeight = FontWeight.Bold)
-                            Text(formatTime(remaining), color = Gold, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("SCHEDA ATTIVA", color = Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                            Text(routineName.ifBlank { "La tua scheda" }, color = White, fontSize = 21.sp,
+                                fontWeight = FontWeight.Bold, lineHeight = 25.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                            if (routineDay.isNotBlank()) Text(routineDay, color = Muted, fontSize = 13.sp)
                         }
-                        Icon(Icons.Default.ChevronRight, "Apri timer", tint = Muted)
+                    }
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Gold).padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("Apri scheda attiva", color = Black, fontWeight = FontWeight.Black, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        Icon(Icons.Default.ArrowForward, null, tint = Black, modifier = Modifier.size(20.dp))
                     }
                 }
             }
         }
         item { SectionHeading("Accesso rapido") }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 QuickAction("Archivio", "Trova esercizi", Icons.Default.FitnessCenter, { navigate(2) }, Modifier.weight(1f))
-                QuickAction("Progressi", "Registra carichi", Icons.Default.ShowChart, { navigate(3) }, Modifier.weight(1f))
+                QuickAction("Progressi", "Visualizza andamento", Icons.Default.ShowChart, { navigate(3) }, Modifier.weight(1f))
             }
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                QuickAction("Timer", "Recupero serie", Icons.Default.Timer, { navigate(4) }, Modifier.weight(1f))
-                QuickAction("Scheda", "Modifica o esporta", Icons.Default.List, { navigate(1) }, Modifier.weight(1f))
+            Surface(onClick = { navigate(4) }, modifier = Modifier.fillMaxWidth(), shape = Shape, color = Panel,
+                border = BorderStroke(1.dp, if (timerRunning) Gold.copy(alpha = .65f) else Line)) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Icons.Default.Timer)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(if (timerRunning) "Recupero in corso" else "Timer", color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(if (timerRunning) formatTime(remaining) else "Recupero serie", color = if (timerRunning) Gold else Muted,
+                            fontSize = if (timerRunning) 23.sp else 13.sp, fontWeight = if (timerRunning) FontWeight.Black else FontWeight.Normal)
+                    }
+                    Icon(Icons.Default.ChevronRight, "Apri timer", tint = if (timerRunning) Gold else Muted)
+                }
             }
         }
         if (history.isNotEmpty()) {
             item { SectionHeading("Ultimo risultato") }
             item { LogCard(history.last()) }
         }
-    }
-}
-
-@Composable
-private fun StatCard(label: String, value: String, icon: ImageVector, modifier: Modifier) {
-    ProCard(modifier) {
-        Icon(icon, null, tint = Gold, modifier = Modifier.size(20.dp))
-        Text(value, color = White, fontSize = 32.sp, fontWeight = FontWeight.Black, lineHeight = 36.sp)
-        Text(label, color = Muted, fontSize = 13.sp)
     }
 }
 
@@ -782,65 +767,255 @@ private fun AddExerciseDialog(initialMuscle: String, dismiss: () -> Unit, add: (
     )
 }
 
+// --- Progress: one selected exercise, measured weights, no global log list ---
+private data class DailyWeight(val day: java.time.LocalDate, val kg: Double)
+
+private fun progressWeight(raw: String): Double? {
+    // A single recorded numeric weight, optionally suffixed with "kg".
+    // Entries such as "—", "10+12" or "20/30" are deliberately not guessed.
+    val value = raw.trim().replace(Regex("""\s*kg\s*$""", RegexOption.IGNORE_CASE), "")
+        .replace(',', '.').trim().toDoubleOrNull()
+    return value?.takeIf { it.isFinite() && it >= 0.0 }
+}
+
+private fun progressDay(raw: String): java.time.LocalDate? {
+    val value = raw.trim()
+    return runCatching { java.time.Instant.parse(value).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }.getOrNull()
+        ?: runCatching { java.time.OffsetDateTime.parse(value).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDate() }.getOrNull()
+        ?: runCatching { java.time.LocalDate.parse(value) }.getOrNull()
+        ?: runCatching {
+            java.time.LocalDate.parse(value.substringBefore(' '),
+                java.time.format.DateTimeFormatter.ofPattern("dd/MM/uuuu", Locale.ITALY))
+        }.getOrNull()
+}
+
+private fun dailyWeightPoints(entries: List<LogEntry>): List<DailyWeight> =
+    entries.mapNotNull { entry ->
+        val kg = progressWeight(entry.kg) ?: return@mapNotNull null
+        val day = progressDay(entry.date) ?: return@mapNotNull null
+        DailyWeight(day, kg)
+    }.groupBy { it.day }.map { (day, sameDay) -> DailyWeight(day, sameDay.maxOf { it.kg }) }
+        .sortedBy { it.day }
+
+private fun weightLabel(kg: Double): String {
+    if (kg >= 10000.0) return String.format(Locale.ITALY, "%.1e", kg)
+    return java.text.NumberFormat.getNumberInstance(Locale.ITALY).apply {
+        maximumFractionDigits = 2
+        minimumFractionDigits = 0
+        isGroupingUsed = false
+    }.format(kg)
+}
+
+private fun progressAxisMax(peak: Double): Double {
+    if (peak <= 0.0) return 4.0
+    val target = peak / 4.0
+    if (target == 0.0) return 1.0
+    val scale = Math.pow(10.0, Math.floor(Math.log10(target)))
+    if (scale <= 0.0 || !scale.isFinite()) return peak.coerceAtLeast(1.0)
+    val multiplier = listOf(1.0, 2.0, 2.5, 5.0, 10.0).firstOrNull { it * scale >= target } ?: 10.0
+    val top = 4.0 * multiplier * scale
+    return if (top.isFinite() && top >= peak) top else peak
+}
+
+@Composable
+private fun DailyWeightChart(points: List<DailyWeight>) {
+    val peak = points.maxOfOrNull { it.kg } ?: 0.0
+    val axisMax = progressAxisMax(peak)
+    val format = remember(points) {
+        val spansYears = points.firstOrNull()?.day?.year != points.lastOrNull()?.day?.year
+        java.time.format.DateTimeFormatter.ofPattern(if (spansYears) "dd/MM/yy" else "dd/MM", Locale.ITALY)
+    }
+    val description = if (points.isEmpty()) {
+        "Nessun carico da visualizzare"
+    } else if (points.size == 1) {
+        "Un giorno registrato, massimo ${weightLabel(peak)} kg"
+    } else {
+        "${points.size} giorni registrati, massimo iniziale ${weightLabel(points.first().kg)} kg, ultimo ${weightLabel(points.last().kg)} kg"
+    }
+    Canvas(
+        Modifier.fillMaxWidth().height(220.dp)
+            .semantics { contentDescription = description }
+    ) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.rgb(169, 173, 178)
+            textSize = 11.sp.toPx()
+            typeface = android.graphics.Typeface.DEFAULT
+        }
+        val labelValues = (0..4).map { weightLabel(axisMax * (it / 4.0)) }
+        val marginLeft = (labelValues.maxOfOrNull { paint.measureText(it) } ?: 0f) + 11.dp.toPx()
+        val marginRight = 9.dp.toPx()
+        val plotTop = 12.dp.toPx()
+        val plotBottom = (size.height - 30.dp.toPx()).coerceAtLeast(plotTop + 1f)
+        val plotLeft = marginLeft.coerceAtMost(size.width * .45f)
+        val plotRight = (size.width - marginRight).coerceAtLeast(plotLeft + 1f)
+        val plotHeight = plotBottom - plotTop
+        val plotWidth = plotRight - plotLeft
+        val gridColor = Line
+        val native = drawContext.canvas.nativeCanvas
+        paint.textAlign = Paint.Align.RIGHT
+        for (i in 0..4) {
+            val y = plotBottom - plotHeight * i / 4f
+            drawLine(gridColor, androidx.compose.ui.geometry.Offset(plotLeft, y),
+                androidx.compose.ui.geometry.Offset(plotRight, y), strokeWidth = 1.dp.toPx())
+            native.drawText(labelValues[i], plotLeft - 6.dp.toPx(), y - (paint.ascent() + paint.descent()) / 2f, paint)
+        }
+        if (points.isEmpty()) return@Canvas
+        val firstDay = points.first().day.toEpochDay()
+        val lastDay = points.last().day.toEpochDay()
+        val daySpan = (lastDay - firstDay).toDouble()
+        fun x(p: DailyWeight): Float = if (daySpan <= 0.0) plotLeft + plotWidth / 2f
+            else plotLeft + plotWidth * ((p.day.toEpochDay() - firstDay) / daySpan).toFloat()
+        fun y(p: DailyWeight): Float = plotBottom - ((p.kg / axisMax).coerceIn(0.0, 1.0)).toFloat() * plotHeight
+        val mapped = points.map { androidx.compose.ui.geometry.Offset(x(it), y(it)) }
+        if (mapped.size > 1) {
+            val fill = androidx.compose.ui.graphics.Path().apply {
+                moveTo(mapped.first().x, plotBottom)
+                mapped.forEach { lineTo(it.x, it.y) }
+                lineTo(mapped.last().x, plotBottom)
+                close()
+            }
+            drawPath(fill, brush = Brush.verticalGradient(
+                colors = listOf(Gold.copy(alpha = .23f), Gold.copy(alpha = .015f)),
+                startY = plotTop, endY = plotBottom
+            ))
+            val line = androidx.compose.ui.graphics.Path().apply {
+                moveTo(mapped.first().x, mapped.first().y)
+                mapped.drop(1).forEach { lineTo(it.x, it.y) }
+            }
+            drawPath(line, color = Gold, style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
+        }
+        // For long histories avoid cluttering the chart with overlapping dots.
+        val dotRadius = if (mapped.size <= 50) 3.5.dp.toPx() else 2.dp.toPx()
+        mapped.forEachIndexed { i, point ->
+            if (mapped.size <= 100 || i == 0 || i == mapped.lastIndex) {
+                drawCircle(Panel, radius = dotRadius + 1.5.dp.toPx(), center = point)
+                drawCircle(Gold, radius = dotRadius, center = point)
+            }
+        }
+        paint.textSize = 11.sp.toPx()
+        val labelY = plotBottom + 20.dp.toPx()
+        if (points.size == 1) {
+            paint.textAlign = Paint.Align.CENTER
+            native.drawText(points.first().day.format(format), mapped.first().x, labelY, paint)
+        } else {
+            paint.textAlign = Paint.Align.LEFT
+            native.drawText(points.first().day.format(format), plotLeft, labelY, paint)
+            paint.textAlign = Paint.Align.RIGHT
+            native.drawText(points.last().day.format(format), plotRight, labelY, paint)
+            if (points.size > 2 && plotWidth > 185.dp.toPx()) {
+                val middle = points[points.size / 2]
+                val mx = x(middle)
+                val label = middle.day.format(format)
+                val halfWidth = paint.measureText(label) / 2
+                val firstWidth = paint.measureText(points.first().day.format(format))
+                val lastWidth = paint.measureText(points.last().day.format(format))
+                if (mx - halfWidth > plotLeft + firstWidth + 8.dp.toPx() &&
+                    mx + halfWidth < plotRight - lastWidth - 8.dp.toPx()) {
+                    paint.textAlign = Paint.Align.CENTER
+                    native.drawText(label, mx, labelY, paint)
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ProgressScreen(exercises: List<Exercise>, history: List<LogEntry>, save: (String, String, String) -> Unit) {
-    var chosen by remember(exercises) { mutableStateOf(exercises.firstOrNull()?.name ?: "") }
+    // Include any exercise with historical entries, even if it has been
+    // removed from a workout or is no longer present in the exercise archive.
+    val names = remember(exercises, history) {
+        (exercises.map { it.name } + history.map { it.exercise })
+            .filter { it.isNotBlank() }.distinctBy(::normalizedName)
+            .sortedBy(::normalizedName)
+    }
+    var selectedName by remember { mutableStateOf("") }
     var expanded by remember { mutableStateOf(false) }
-    var kg by remember { mutableStateOf("") }
-    var reps by remember { mutableStateOf("10") }
-    val weight = kg.trim().replace(',', '.').toDoubleOrNull()
-    val valid = chosen.isNotBlank() && weight != null && weight.isFinite() && weight >= 0.0 && (reps.toIntOrNull() ?: 0) > 0
+    var manual by remember { mutableStateOf(false) }
+    val chosen = names.firstOrNull { normalizedName(it) == normalizedName(selectedName) }
+        ?: history.asReversed().firstNotNullOfOrNull { entry ->
+            names.firstOrNull { normalizedName(it) == normalizedName(entry.exercise) }
+        } ?: names.firstOrNull().orEmpty()
+    val entries = remember(history, chosen) { history.filter { normalizedName(it.exercise) == normalizedName(chosen) } }
+    val points = remember(entries) { dailyWeightPoints(entries) }
+    val best = points.maxOfOrNull { it.kg }
+    val skipped = entries.count { progressWeight(it.kg) == null || progressDay(it.date) == null }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+    LazyColumn(modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        item { PageHeading("Carichi e progressi", "Registra le serie e consulta lo storico.") }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatCard("Risultati salvati", history.size.toString(), Icons.Default.ShowChart, Modifier.weight(1f))
-                StatCard("Esercizi registrati", history.map { it.exercise }.distinct().size.toString(), Icons.Default.FitnessCenter, Modifier.weight(1f))
-            }
-        }
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item { PageHeading("Progressi", "Seleziona un esercizio per seguirne l’andamento.") }
         item {
             ProCard(Modifier.fillMaxWidth()) {
-                SectionHeading("Nuovo risultato")
-                if (exercises.isEmpty()) {
-                    Text("Aggiungi prima un esercizio nella scheda.", color = Muted, fontSize = 14.sp)
-                } else {
+                SectionHeading("Esercizio")
+                if (names.isEmpty()) Text("Aggiungi un esercizio alla scheda per iniziare.", color = Muted)
+                else {
                     ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
-                        OutlinedTextField(
-                            chosen, {}, readOnly = true, label = { Text("Esercizio") },
+                        OutlinedTextField(chosen, {}, readOnly = true,
                             modifier = Modifier.menuAnchor().fillMaxWidth(),
                             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
-                            shape = RoundedCornerShape(12.dp)
-                        )
+                            shape = RoundedCornerShape(12.dp), maxLines = 3)
                         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            exercises.forEach { ex ->
-                                DropdownMenuItem(text = { Text(ex.name) }, onClick = { chosen = ex.name; expanded = false })
+                            names.forEach { name ->
+                                DropdownMenuItem(text = { Text(name) }, onClick = { selectedName = name; expanded = false })
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(kg, { kg = it }, label = { Text("Kg") },
-                            modifier = Modifier.weight(1f), singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), shape = RoundedCornerShape(12.dp))
-                        OutlinedTextField(reps, { reps = it }, label = { Text("Ripetizioni") },
-                            modifier = Modifier.weight(1f), singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), shape = RoundedCornerShape(12.dp))
-                    }
                 }
-                GoldButton("Salva risultato", Icons.Default.Check, {
-                    save(chosen, kg.trim(), reps.trim())
-                    kg = ""
-                }, Modifier.fillMaxWidth(), valid)
             }
         }
-        item { SectionHeading("Storico", "${history.size} risultati") }
-        if (history.isEmpty()) item { EmptyCard(Icons.Default.ShowChart, "Ancora nessun risultato", "Registra il primo carico per iniziare lo storico.") }
-        items(history.asReversed()) { entry -> LogCard(entry) }
+        if (chosen.isNotBlank()) {
+            item {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Metric("Record", best?.let { "${weightLabel(it)} kg" } ?: "—", Modifier.weight(1f))
+                    Metric("Ultimo giorno", points.lastOrNull()?.let { "${weightLabel(it.kg)} kg" } ?: "—", Modifier.weight(1f))
+                }
+            }
+            item {
+                ProCard(Modifier.fillMaxWidth()) {
+                    SectionHeading("Andamento del carico")
+                    Text("Massimo giornaliero (kg)", color = Muted, fontSize = 12.sp)
+                    if (points.isEmpty()) {
+                        EmptyCard(Icons.Default.ShowChart, "Nessun carico rappresentabile",
+                            "Registra un peso numerico per visualizzare il grafico.")
+                    } else {
+                        DailyWeightChart(points)
+                        Text("${points.size} ${if (points.size == 1) "giorno registrato" else "giorni registrati"} · ${entries.size} risultati di questo esercizio",
+                            color = Muted, fontSize = 12.sp)
+                        if (points.size == 1) Text("Il grafico mostrerà l’andamento appena registri altre giornate.", color = Muted, fontSize = 12.sp)
+                    }
+                    if (skipped > 0) Text("$skipped risultati senza peso numerico singolo o data valida: non rappresentati nel grafico.", color = Muted, fontSize = 11.sp)
+                }
+            }
+            item {
+                OutlinedButton(onClick = { selectedName = chosen; manual = true },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(12.dp)) {
+                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp)); Text("Registra risultato manuale")
+                }
+            }
+        }
+        // Raw results are kept in the workout history and JSON backup, but
+        // the progress page intentionally contains no global log list.
+    }
+    if (manual) {
+        var kg by remember { mutableStateOf("") }
+        var reps by remember { mutableStateOf("10") }
+        val weight = progressWeight(kg)
+        val valid = weight != null && (reps.trim().toIntOrNull() ?: 0) > 0
+        AlertDialog(onDismissRequest = { manual = false }, title = { Text("Registra risultato") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(chosen, color = Gold, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(kg, { kg = it.take(30) }, label = { Text("Carico (kg)") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                    OutlinedTextField(reps, { reps = it.take(8) }, label = { Text("Ripetizioni") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                }
+            }, confirmButton = { TextButton(enabled = valid, onClick = {
+                // The store already appends the kg suffix; save only a number.
+                save(chosen, kg.trim().replace(Regex("""\s*kg\s*$""", RegexOption.IGNORE_CASE), "").trim(), reps.trim()); manual = false
+            }) { Text("Salva") } }, dismissButton = { TextButton(onClick = { manual = false }) { Text("Annulla") } })
     }
 }
 
