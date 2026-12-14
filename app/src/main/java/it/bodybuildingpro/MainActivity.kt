@@ -1,5 +1,15 @@
 package it.bodybuildingpro
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -71,8 +81,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.2 — Premium black & gold.
-// The existing package, preferences name and routines/logs serialization are retained.
+// BODYBUILDING PRO 1.3 — Premium black & gold.
+// Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
 private val PanelLight = Color(0xFF22262A)
@@ -84,7 +94,7 @@ private val White = Color(0xFFF7F6F3)
 private val Red = Color(0xFFFF9B92)
 private val Shape = RoundedCornerShape(18.dp)
 
-private val muscleGroups = listOf("Tutti", "Petto", "Schiena", "Spalle", "Gambe", "Bicipiti", "Tricipiti", "Addominali")
+private val muscleGroups = listOf("Tutti", "Petto", "Schiena", "Spalle", "Gambe", "Bicipiti", "Tricipiti", "Braccia", "Addominali", "Altro")
 private const val DEFAULT_ROUTINE = "Panca piana|Petto|🏋️|4|8-10;Croci manubri|Petto|💪|3|12;Lat machine|Schiena|🦾|4|10;Rematore|Schiena|🏋️|3|10;Squat|Gambe|🦵|4|8-10;Leg press|Gambe|🦵|3|12;Shoulder press|Spalle|🏋️|3|10;Curl bilanciere|Bicipiti|💪|3|10;Push down|Tricipiti|💪|3|12;Crunch|Addominali|🔥|3|15"
 
 data class Exercise(val name: String, val muscle: String, val icon: String, val sets: Int = 3, val reps: String = "10-12")
@@ -168,108 +178,166 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
     val ctx = LocalContext.current
-    val prefs = remember { ctx.getSharedPreferences("bbpro", Context.MODE_PRIVATE) }
+    val store = remember(ctx) { WorkoutStore(ctx.applicationContext) }
+    val scope = rememberCoroutineScope()
     var tab by remember { mutableIntStateOf(if (timerOpenRequest > 0) 4 else 0) }
     LaunchedEffect(timerOpenRequest) { if (timerOpenRequest > 0) tab = 4 }
-    var routineName by remember { mutableStateOf(prefs.getString("routine_name", "Scheda A - Upper Body") ?: "Scheda A - Upper Body") }
-    var routines by remember { mutableStateOf(prefs.getString("routines", DEFAULT_ROUTINE) ?: DEFAULT_ROUTINE) }
-    var logs by remember { mutableStateOf(prefs.getString("logs", "") ?: "") }
+    LaunchedEffect(store) { store.checkpoint() }
     var selectedMuscle by remember { mutableStateOf("Tutti") }
-    var catalogRaw by remember {
-        val defaults = decodeExercises(DEFAULT_ROUTINE) + Exercise("Alzate laterali", "Spalle", "🏋️", 3, "12") + decodeExercises(routines)
-        val merged = defaults.distinctBy { it.name.trim().lowercase(Locale.ITALY) }
-        mutableStateOf(prefs.getString("exercise_catalog", encodeExercises(merged)) ?: encodeExercises(merged))
+    var preview by remember { mutableStateOf<ImportPreview?>(null) }
+    var restoreRequested by remember { mutableStateOf<WorkoutData?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            busy = true
+            scope.launch {
+                try {
+                    preview = withContext(Dispatchers.IO) { readWorkoutFile(ctx, uri) }
+                } catch (e: Exception) {
+                    message = "Importazione non riuscita. Controlla che il file sia un JSON valido di Gym Tracker o BODYBUILDING PRO. Nessun dato esistente è stato modificato."
+                } finally { busy = false }
+            }
+        }
     }
-    val catalog = remember(catalogRaw) { decodeExercises(catalogRaw) }
-    LaunchedEffect(catalogRaw) {
-        prefs.edit().putString("exercise_catalog", catalogRaw).apply()
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            val snapshot = store.exportText()
+            busy = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val stream = ctx.contentResolver.openOutputStream(uri, "wt") ?: error("File non accessibile")
+                        stream.use { it.write(snapshot.toByteArray(Charsets.UTF_8)); it.flush() }
+                    }
+                    message = "Backup JSON salvato. Conservalo anche fuori dal telefono (per esempio sul computer o nel tuo cloud)."
+                } catch (_: Exception) { message = "Salvataggio non riuscito. Prova a scegliere un’altra cartella." }
+                finally { busy = false }
+            }
+        }
     }
+
+    val state = store.data
+    val activePlan = store.active
+    val catalog = remember(state.catalog) { state.catalog.map { it.basic() } }
+    val exercises = remember(activePlan.exercises) { activePlan.exercises.map { it.basic() } }
+    val allExercises = remember(state.plans, state.catalog) {
+        (state.plans.flatMap { it.exercises } + state.catalog).uniqueNames().map { it.basic() }
+    }
+    val history = state.history
     val timerSnapshot = RestTimerState.snapshot
     val restSeconds = timerSnapshot.durationSeconds
     val remaining = timerSnapshot.remainingSeconds
     val timerRunning = timerSnapshot.running
     val timerPaused = timerSnapshot.paused
 
-    val exercises = remember(routines) { decodeExercises(routines) }
-    val history = remember(logs) { decodeLogs(logs) }
-
-    fun saveExercises(updated: List<Exercise>) {
-        routines = encodeExercises(updated)
-        prefs.edit().putString("routines", routines).apply()
-    }
-
-    fun addToRoutine(exercise: Exercise) {
-        if (catalog.none { it.name.equals(exercise.name, ignoreCase = true) }) {
-            catalogRaw = encodeExercises(catalog + exercise)
-            prefs.edit().putString("exercise_catalog", catalogRaw).apply()
-        }
-        if (exercises.any { it.name.equals(exercise.name, ignoreCase = true) }) {
-            Toast.makeText(ctx, "Esercizio già presente nella scheda", Toast.LENGTH_SHORT).show()
-            return
-        }
-        saveExercises(exercises + exercise)
-        Toast.makeText(ctx, "Esercizio aggiunto alla scheda", Toast.LENGTH_SHORT).show()
-    }
-
-    fun saveName(name: String) {
-        routineName = name
-        prefs.edit().putString("routine_name", name).apply()
-    }
-
-    fun saveLog(exercise: String, kg: String, reps: String) {
-        val date = SimpleDateFormat("dd/MM/yyyy", Locale.ITALY).format(Date())
-        val entry = "$exercise|$kg kg|$reps reps|$date"
-        logs = if (logs.isBlank()) entry else "$logs\n$entry"
-        prefs.edit().putString("logs", logs).apply()
-        Toast.makeText(ctx, "Risultato salvato", Toast.LENGTH_SHORT).show()
-    }
-
     fun setDuration(seconds: Int) = RestTimerService.reset(ctx, seconds)
-
     fun toggleTimer() {
-        if (timerRunning) RestTimerService.pause(ctx)
-        else onStartTimer()
+        if (timerRunning) RestTimerService.pause(ctx) else onStartTimer()
     }
-
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = Gold, onPrimary = Black, primaryContainer = Gold.copy(alpha = 0.15f),
-            onPrimaryContainer = Gold, secondary = GoldDark, background = Black, onBackground = White,
-            surface = Panel, onSurface = White, surfaceVariant = PanelLight,
-            onSurfaceVariant = Muted, outline = Line, error = Red
-        )
-    ) {
-        Scaffold(
-            containerColor = Black,
-            topBar = { BrandHeader() },
-            bottomBar = { MainNavigation(tab, { tab = it }, timerRunning) }
-        ) { padding ->
+    fun beginRest(seconds: Int) {
+        if (RestTimerState.snapshot.running) { tab = 4; return }
+        RestTimerService.reset(ctx, seconds)
+        onStartTimer()
+    }
+    fun clearPersonalData() {
+        try {
+            store.clearAll()
+            RestTimerService.reset(ctx, 90)
+            runCatching {
+                android.webkit.CookieManager.getInstance().removeAllCookies(null)
+                android.webkit.CookieManager.getInstance().flush()
+                android.webkit.WebStorage.getInstance().deleteAllData()
+                android.webkit.WebView(ctx).apply { clearCache(true); clearHistory(); destroy() }
+            }
+            selectedMuscle = "Tutti"
+            tab = 1
+            message = "Dati personali eliminati. L’app è pronta per un nuovo allenamento."
+        } catch (_: Exception) { message = "Impossibile completare il ripristino. Verifica lo spazio disponibile." }
+    }
+    MaterialTheme(colorScheme = darkColorScheme(
+        primary = Gold, onPrimary = Black, primaryContainer = Gold.copy(alpha = 0.15f),
+        onPrimaryContainer = Gold, secondary = GoldDark, background = Black, onBackground = White,
+        surface = Panel, onSurface = White, surfaceVariant = PanelLight,
+        onSurfaceVariant = Muted, outline = Line, error = Red
+    )) {
+        Scaffold(containerColor = Black, topBar = { BrandHeader() },
+            bottomBar = { MainNavigation(tab, { tab = it }, timerRunning) }) { padding ->
             Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                 when (tab) {
-                    0 -> HomeScreen(routineName, exercises, history, timerRunning, remaining, { tab = it })
-                    1 -> RoutineScreen(
-                        routineName = routineName,
-                        onNameChange = { saveName(it) },
-                        exercises = exercises,
-                        onDelete = { index -> saveExercises(exercises.filterIndexed { i, _ -> i != index }) },
-                        onAdd = { tab = 2 },
-                        onExport = { exportPdf(ctx, routineName.ifBlank { "Scheda" }, exercises) }
-                    )
-                    2 -> ExerciseScreen(
-                        exercises = catalog,
-                        routine = exercises,
-                        selectedMuscle = selectedMuscle,
-                        onMuscleChange = { selectedMuscle = it },
-                        onAdd = { exercise ->
-                            addToRoutine(exercise)
-                            selectedMuscle = exercise.muscle
-                        }
-                    )
-                    3 -> ProgressScreen(exercises, history, { ex, kg, reps -> saveLog(ex, kg, reps) })
+                    0 -> HomeScreen(activePlan.name, exercises, history, timerRunning, remaining, { tab = it })
+                    1 -> WorkoutPlansScreen(store, timerSnapshot,
+                        onBrowse = { tab = 2 },
+                        onPdf = { exportPdf(ctx, activePlan.name, exercises) },
+                        onImport = { importLauncher.launch(arrayOf("*/*")) },
+                        onBackup = { exportLauncher.launch("BODYBUILDING_PRO_backup_" + SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.ITALY).format(Date()) + ".json") },
+                        onStartRest = { beginRest(it) },
+                        onOpenTimer = { tab = 4 },
+                        onErase = { clearPersonalData() })
+                    2 -> ExerciseScreen(catalog, exercises, selectedMuscle, { selectedMuscle = it }) { ex ->
+                        if (store.addExercise(ex)) {
+                            selectedMuscle = ex.muscle
+                            Toast.makeText(ctx, "Esercizio aggiunto alla scheda", Toast.LENGTH_SHORT).show()
+                        } else Toast.makeText(ctx, "Esercizio già presente nella scheda", Toast.LENGTH_SHORT).show()
+                    }
+                    3 -> ProgressScreen(allExercises, history) { ex, kg, reps ->
+                        store.log(ex, kg, reps)
+                        Toast.makeText(ctx, "Risultato salvato", Toast.LENGTH_SHORT).show()
+                    }
                     4 -> TimerScreen(restSeconds, remaining, timerRunning, timerPaused,
                         { setDuration(it) }, { toggleTimer() }, { setDuration(restSeconds) })
                 }
             }
+        }
+        if (busy) AlertDialog(onDismissRequest = {}, title = { Text("Attendi…") },
+            text = { Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 3.dp)
+                Spacer(Modifier.width(12.dp)); Text("Elaborazione del file")
+            } }, confirmButton = {})
+        val loaded = preview
+        if (loaded != null) {
+            val count = loaded.plans.sumOf { it.exercises.size }
+            val sets = loaded.plans.sumOf { p -> p.exercises.sumOf { it.sets.size } }
+            val done = loaded.plans.sumOf { p -> p.exercises.sumOf { e -> e.sets.count { it.done } } }
+            val vids = loaded.plans.sumOf { p -> p.exercises.count { it.video.isNotBlank() } }
+            AlertDialog(onDismissRequest = { preview = null }, title = { Text(if (loaded.backup != null) "Backup BODYBUILDING PRO" else "Importa allenamenti") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        Text("${loaded.plans.size} schede · $count esercizi")
+                        Text("$sets serie ($done completate) · $vids video")
+                        Text("${loaded.history.size} risultati storici")
+                        Text("Verranno conservati carichi, ripetizioni e stato delle serie. I dati della sezione dieta non vengono importati.", color = Muted, fontSize = 13.sp)
+                        if (loaded.backup != null) {
+                            Text("Ripristina backup sostituisce esattamente i dati attuali. Aggiungi schede li mantiene e crea copie.", color = Muted, fontSize = 13.sp)
+                            GoldButton("Ripristina backup", Icons.Default.Refresh, { restoreRequested = loaded.backup; preview = null }, Modifier.fillMaxWidth())
+                        }
+                    }
+                }, confirmButton = { TextButton(onClick = {
+                    try {
+                        store.import(loaded); preview = null; tab = 1
+                        message = "Schede importate con carichi, serie e storico. I dati precedenti sono stati mantenuti."
+                    } catch (_: Exception) {
+                        preview = null
+                        message = "Importazione non completata: verifica lo spazio e il numero di schede salvate."
+                    }
+                }) { Text("Aggiungi schede") } },
+                dismissButton = { TextButton(onClick = { preview = null }) { Text("Annulla") } })
+        }
+        val backup = restoreRequested
+        if (backup != null) AlertDialog(onDismissRequest = { restoreRequested = null }, title = { Text("Sostituire i dati attuali?") },
+            text = { Text("Il backup sostituirà tutte le schede, l’archivio personalizzato, lo stato delle serie e lo storico attualmente salvati. Se vuoi conservarli, annulla ed esporta prima un backup.") },
+            confirmButton = { TextButton(onClick = {
+                restoreRequested = null
+                try {
+                    store.restore(backup); tab = 1; selectedMuscle = "Tutti"
+                    message = "Backup ripristinato correttamente."
+                } catch (_: Exception) { message = "Ripristino non riuscito." }
+            }) { Text("Conferma ripristino", color = Gold) } },
+            dismissButton = { TextButton(onClick = { restoreRequested = null }) { Text("Annulla") } })
+        message?.let { text ->
+            AlertDialog(onDismissRequest = { message = null }, title = { Text("BODYBUILDING PRO") },
+                text = { Text(text) }, confirmButton = { TextButton(onClick = { message = null }) { Text("OK") } })
         }
     }
 }
@@ -498,58 +566,6 @@ private fun QuickAction(title: String, subtitle: String, icon: ImageVector, clic
 }
 
 @Composable
-private fun RoutineScreen(
-    routineName: String, onNameChange: (String) -> Unit, exercises: List<Exercise>,
-    onDelete: (Int) -> Unit, onAdd: () -> Unit, onExport: () -> Unit
-) {
-    var deleteIndex by remember { mutableStateOf<Int?>(null) }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item { PageHeading("La tua scheda", "Personalizza il programma di allenamento.") }
-        item {
-            ProCard(Modifier.fillMaxWidth()) {
-                OutlinedTextField(
-                    value = routineName, onValueChange = onNameChange, modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Nome scheda") }, singleLine = true, shape = RoundedCornerShape(12.dp),
-                    leadingIcon = { Icon(Icons.Default.Edit, null, tint = Gold) }
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-                    Metric("Esercizi", exercises.size.toString(), Modifier.weight(1f))
-                    Metric("Serie totali", exercises.sumOf { it.sets }.toString(), Modifier.weight(1f))
-                }
-                GoldButton("Esporta scheda PDF", Icons.Default.PictureAsPdf, onExport, Modifier.fillMaxWidth(), exercises.isNotEmpty())
-            }
-        }
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Esercizi inseriti", color = White, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
-                TextButton(onClick = onAdd) {
-                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
-                    Text("Aggiungi")
-                }
-            }
-        }
-        if (exercises.isEmpty()) item { EmptyCard(Icons.Default.FitnessCenter, "Nessun esercizio", "Aggiungi un esercizio dall’archivio.") }
-        items(exercises.size) { index ->
-            ExerciseRow(exercises[index], index + 1, onDelete = { deleteIndex = index })
-        }
-    }
-    val index = deleteIndex
-    if (index != null && index in exercises.indices) {
-        AlertDialog(
-            onDismissRequest = { deleteIndex = null },
-            title = { Text("Rimuovere l’esercizio?") },
-            text = { Text("${exercises[index].name} verrà rimosso dalla scheda. Resterà disponibile nell’archivio. I risultati già registrati restano nello storico.") },
-            confirmButton = { TextButton(onClick = { onDelete(index); deleteIndex = null }) { Text("Rimuovi", color = Red) } },
-            dismissButton = { TextButton(onClick = { deleteIndex = null }) { Text("Annulla") } }
-        )
-    }
-}
-
-@Composable
 private fun Metric(label: String, value: String, modifier: Modifier) {
     Column(modifier.clip(RoundedCornerShape(12.dp)).background(PanelLight).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -572,7 +588,12 @@ private val exerciseTiles = mapOf(
 @Composable
 private fun ExerciseThumbnail(exercise: Exercise, modifier: Modifier = Modifier.size(60.dp)) {
     val context = LocalContext.current
-    val index = exerciseTiles[exercise.name.trim().lowercase(Locale.ITALY)] ?: 11
+    val foundTile = exerciseTiles[exercise.name.trim().lowercase(Locale.ITALY)]
+    if (foundTile == null) {
+        MusclePicture(inferMuscle(exercise.name, exercise.muscle).tile, modifier)
+        return
+    }
+    val index = foundTile
     val atlas = remember(context) {
         val id = context.resources.getIdentifier("exercise_atlas", "drawable", context.packageName)
         cachedAtlas ?: (if (id == 0) null else BitmapFactory.decodeResource(context.resources, id)?.asImageBitmap()).also {
@@ -653,7 +674,7 @@ private fun ExerciseRow(
                     Text(ex.muscle, color = Gold, fontWeight = FontWeight.Bold)
                     Text(if (exerciseTiles.containsKey(ex.name.trim().lowercase(Locale.ITALY)))
                         "Illustrazione indicativa del movimento."
-                        else "Illustrazione anatomica generica per esercizio personalizzato.",
+                        else "Illustrazione indicativa del gruppo muscolare principale.",
                         color = Muted, fontSize = 12.sp)
                 }
             },
@@ -830,7 +851,7 @@ private fun LogCard(entry: LogEntry) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(entry.exercise, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                if (entry.date.isNotBlank()) Text(entry.date, color = Muted, fontSize = 12.sp)
+                if (entry.date.isNotBlank()) Text(displayLogDate(entry.date), color = Muted, fontSize = 12.sp)
             }
         }
         if (entry.kg.isNotBlank()) {
@@ -910,7 +931,7 @@ private fun TimerScreen(
                 SectionHeading("Durata recupero")
                 Text("Tre segnali brevi negli ultimi 3 secondi e uno lungo alla fine. Lo schermo resta acceso mentre usi l’app.", color = Muted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    listOf(30, 60, 90, 120, 180).forEach { seconds ->
+                    (listOf(30, 60, 75, 90, 105, 120, 150, 180) + restSeconds).distinct().sorted().forEach { seconds ->
                         ProChip(formatTime(seconds), restSeconds == seconds) { selectDuration(seconds) }
                     }
                 }
@@ -1230,4 +1251,773 @@ class RestTimerService : Service() {
         .setShowWhen(true)
         .setOnlyAlertOnce(true)
         .build()
+}
+
+// --- Local workout library, Gym Tracker import/export and migration ---
+private data class MuscleFocus(val group: String, val label: String, val tile: Int)
+
+private fun inferMuscle(name: String, hint: String = ""): MuscleFocus {
+    val n = name.lowercase(Locale.ITALY)
+    return when {
+        "superset" in n && ("curl" in n || "braccia" in n) -> MuscleFocus("Braccia", "Bicipiti e tricipiti", 11)
+        "reverse pec" in n || "alzate a 90" in n || "deltoidi posterior" in n -> MuscleFocus("Spalle", "Deltoidi posteriori", 3)
+        "leg curl" in n || "stacchi rumeni" in n || "rdl" in n || "femorali" in n -> MuscleFocus("Gambe", "Femorali", 7)
+        "calf" in n || "polpacci" in n -> MuscleFocus("Gambe", "Polpacci", 8)
+        "glute" in n || "hip thrust" in n -> MuscleFocus("Gambe", "Glutei", 10)
+        "crunch" in n || "plank" in n || "addominal" in n -> MuscleFocus("Addominali", "Addominali", 9)
+        "pushdown" in n || "push down" in n || "french press" in n || "estensioni sopra" in n || "tricipiti" in n -> MuscleFocus("Tricipiti", "Tricipiti", 5)
+        "curl" in n || "bicipiti" in n -> MuscleFocus("Bicipiti", "Bicipiti", 4)
+        "alzate laterali" in n || "shoulder press" in n || "lento avanti" in n || "tirate al mento" in n || "military press" in n -> MuscleFocus("Spalle", "Deltoidi", 2)
+        "lat machine" in n || "rematore" in n || "pulley" in n || "trazioni" in n || "t-bar" in n -> MuscleFocus("Schiena", "Dorso", 1)
+        "leg press" in n || "squat" in n || "leg extension" in n || "quadricipiti" in n || "affondi" in n -> MuscleFocus("Gambe", "Quadricipiti", 6)
+        "chest press" in n || "panca" in n || "croci" in n || "pec deck" in n -> MuscleFocus("Petto", "Pettorali", 0)
+        else -> when (hint) {
+            "Petto" -> MuscleFocus(hint, "Pettorali", 0)
+            "Schiena" -> MuscleFocus(hint, "Dorso", 1)
+            "Spalle" -> MuscleFocus(hint, "Deltoidi", 2)
+            "Bicipiti" -> MuscleFocus(hint, hint, 4)
+            "Tricipiti" -> MuscleFocus(hint, hint, 5)
+            "Gambe" -> MuscleFocus(hint, "Quadricipiti", 6)
+            "Addominali" -> MuscleFocus(hint, hint, 9)
+            "Braccia" -> MuscleFocus(hint, "Bicipiti e tricipiti", 11)
+            else -> MuscleFocus("Altro", "Gruppo non specificato", -1)
+        }
+    }
+}
+
+private fun parseRest(note: String): Int {
+    val seconds = Regex("""\((\d+)\s*s\)""", RegexOption.IGNORE_CASE)
+        .find(note)?.groupValues?.get(1)?.toIntOrNull()
+    if (seconds != null) return seconds.coerceIn(1, 3600)
+    val time = Regex("""\brec\s*:\s*(\d+)\s*['’′](?:\s*(\d+)\s*["”″]?)?""", RegexOption.IGNORE_CASE).find(note)
+    if (time != null) {
+        val minutes = time.groupValues[1].toLongOrNull() ?: 0L
+        val secs = time.groupValues[2].toLongOrNull() ?: 0L
+        return (minutes.coerceAtMost(60L) * 60L + secs.coerceAtMost(3600L)).coerceIn(1L, 3600L).toInt()
+    }
+    return 90
+}
+
+private fun parseTarget(note: String): String {
+    val first = note.substringBefore('|').trim()
+    val match = Regex("""^\d+\s*(?:serie|giri)\s*x\s*(.+)$""", RegexOption.IGNORE_CASE).find(first)
+    return (match?.groupValues?.get(1)?.replace(Regex("""\s*rip\b""", RegexOption.IGNORE_CASE), "")?.trim()
+        ?: "10-12").take(100)
+}
+
+private fun newId(): String = java.util.UUID.randomUUID().toString()
+private data class WorkoutSet(val reps: String = "", val weight: String = "", val done: Boolean = false, val logged: Boolean = false)
+private data class WorkoutExercise(
+    val id: String = newId(),
+    val name: String,
+    val group: String,
+    val focus: String,
+    val tile: Int,
+    val target: String = "10-12",
+    val note: String = "",
+    val video: String = "",
+    val rest: Int = 90,
+    val sets: List<WorkoutSet> = List(3) { WorkoutSet() }
+) {
+    fun basic() = Exercise(name, group, "🏋️", sets.size, target)
+    fun template() = copy(id = newId(), sets = List(sets.size.coerceAtLeast(1)) { WorkoutSet() })
+    fun newSession() = copy(sets = sets.map { it.copy(done = false, logged = false) })
+}
+private data class WorkoutPlan(val id: String = newId(), val name: String, val day: String = "", val exercises: List<WorkoutExercise> = emptyList())
+private data class WorkoutData(val plans: List<WorkoutPlan>, val active: String, val catalog: List<WorkoutExercise>, val history: List<LogEntry>)
+private data class ImportPreview(val plans: List<WorkoutPlan>, val history: List<LogEntry>, val extraCatalog: List<WorkoutExercise>, val backup: WorkoutData? = null)
+
+private fun fromBasic(ex: Exercise): WorkoutExercise {
+    val focus = inferMuscle(ex.name, ex.muscle)
+    return WorkoutExercise(name = ex.name, group = focus.group, focus = focus.label, tile = focus.tile,
+        target = ex.reps, sets = List(ex.sets.coerceIn(1, 100)) { WorkoutSet() })
+}
+private fun baseCatalog(): List<WorkoutExercise> =
+    (decodeExercises(DEFAULT_ROUTINE) + Exercise("Alzate laterali", "Spalle", "🏋️", 3, "12")).map(::fromBasic)
+private fun normalizedName(value: String) = value.trim().lowercase(Locale.ITALY)
+private fun List<WorkoutExercise>.uniqueNames() = distinctBy { normalizedName(it.name) }
+
+private fun WorkbookJsonArray(items: Iterable<JSONObject>): JSONArray = JSONArray().also { a -> items.forEach { a.put(it) } }
+private fun WorkoutSet.json() = JSONObject().put("reps", reps).put("weight", weight).put("done", done).put("logged", logged)
+private fun WorkoutExercise.json() = JSONObject().put("id", id).put("name", name).put("group", group)
+    .put("focus", focus).put("tile", tile).put("target", target).put("note", note).put("video", video)
+    .put("rest", rest).put("sets", WorkbookJsonArray(sets.map { it.json() }))
+private fun WorkoutPlan.json() = JSONObject().put("id", id).put("name", name).put("date", day)
+    .put("exercises", WorkbookJsonArray(exercises.map { it.json() }))
+private fun LogEntry.json() = JSONObject().put("exercise", exercise).put("kg", kg).put("reps", reps).put("date", date)
+private fun WorkoutData.json() = JSONObject().put("version", 13).put("active", active)
+    .put("workouts", WorkbookJsonArray(plans.map { it.json() }))
+    .put("catalog", WorkbookJsonArray(catalog.map { it.json() }))
+    .put("historyEntries", WorkbookJsonArray(history.map { it.json() }))
+
+private fun JSONArray.objects(max: Int): List<JSONObject> {
+    require(length() <= max) { "File troppo grande o con troppi elementi" }
+    return (0 until length()).map { getJSONObject(it) }
+}
+private fun JSONObject.stringValue(key: String, fallback: String = ""): String =
+    if (!has(key) || isNull(key)) fallback else optString(key, fallback)
+private fun JSONObject.limited(key: String, max: Int = 1000, fallback: String = ""): String {
+    val value = stringValue(key, fallback)
+    require(value.length <= max) { "Campo troppo lungo: $key" }
+    return value
+}
+private fun safeHttps(value: String): String? {
+    if (value.isBlank()) return null
+    val u = runCatching { android.net.Uri.parse(value.trim()) }.getOrNull() ?: return null
+    return if (u.scheme.equals("https", true) && !u.host.isNullOrBlank() && u.userInfo == null) value.trim() else null
+}
+private fun youtubeId(value: String): String? {
+    val safe = safeHttps(value) ?: return null
+    val u = android.net.Uri.parse(safe)
+    val host = u.host?.lowercase(Locale.US) ?: return null
+    val id = when {
+        host == "youtu.be" -> u.pathSegments.firstOrNull()
+        host in setOf("youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com") -> {
+            when (u.pathSegments.firstOrNull()) {
+                "shorts", "embed", "live", "v" -> u.pathSegments.getOrNull(1)
+                "watch" -> u.getQueryParameter("v")
+                else -> null
+            }
+        }
+        else -> null
+    }
+    return id?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+}
+
+private fun decodeWorkoutExercise(o: JSONObject, preserveId: Boolean): WorkoutExercise {
+    val name = o.limited("name", 250).trim()
+    require(name.isNotBlank()) { "Un esercizio non ha un nome" }
+    val note = o.limited("note", 2500)
+    val inferred = inferMuscle(name, o.stringValue("group"))
+    val specifiedTile = o.optInt("tile", inferred.tile)
+    val setsArray = o.optJSONArray("sets") ?: JSONArray()
+    val sets = setsArray.objects(100).map { row ->
+        val done = row.optBoolean("done", false)
+        WorkoutSet(row.limited("reps", 50), row.limited("weight", 50), done,
+            row.optBoolean("logged", done) || done)
+    }
+    return WorkoutExercise(
+        id = if (preserveId) o.stringValue("id", newId()) else newId(),
+        name = name, group = o.stringValue("group", inferred.group).take(50).ifBlank { inferred.group },
+        focus = o.stringValue("focus", inferred.label).take(80).ifBlank { inferred.label },
+        tile = specifiedTile.takeIf { it in -1..11 } ?: inferred.tile,
+        target = o.limited("target", 100, parseTarget(note)),
+        note = note, video = safeHttps(o.limited("video", 2000)) ?: "",
+        rest = o.optInt("rest", parseRest(note)).coerceIn(1, 3600),
+        sets = sets.ifEmpty { List(3) { WorkoutSet() } }
+    )
+}
+private fun decodeWorkoutPlan(o: JSONObject, preserveId: Boolean): WorkoutPlan {
+    val name = o.limited("name", 250).trim()
+    require(name.isNotBlank()) { "Una scheda non ha un nome" }
+    return WorkoutPlan(
+        id = if (preserveId) o.stringValue("id", newId()) else newId(),
+        name = name, day = o.limited("date", 100),
+        exercises = o.getJSONArray("exercises").objects(150).map { decodeWorkoutExercise(it, preserveId) }
+    )
+}
+private fun decodeHistoryEntries(a: JSONArray): List<LogEntry> = a.objects(20000).map {
+    LogEntry(it.limited("exercise", 250), it.limited("kg", 100), it.limited("reps", 100), it.limited("date", 100))
+}
+
+private fun parseWorkoutImport(raw: String): ImportPreview {
+    val root = JSONObject(raw.removePrefix("\uFEFF"))
+    if (root.optInt("version") == 13 && root.optJSONArray("historyEntries") != null) {
+        val restoredPlans = root.getJSONArray("workouts").objects(500).map { decodeWorkoutPlan(it, true) }
+        require(restoredPlans.isNotEmpty()) { "Il backup non contiene schede" }
+        require(restoredPlans.map { it.id }.distinct().size == restoredPlans.size) { "Identificativi scheda duplicati" }
+        restoredPlans.forEach { plan ->
+            require(plan.exercises.map { it.id }.distinct().size == plan.exercises.size) { "Identificativi esercizio duplicati" }
+        }
+        val archived = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
+        val history = decodeHistoryEntries(root.getJSONArray("historyEntries"))
+        val restored = WorkoutData(restoredPlans, root.stringValue("active", restoredPlans.first().id), archived, history)
+        return ImportPreview(restoredPlans, history, archived, restored)
+    }
+    val plans = root.getJSONArray("workouts").objects(100).map { decodeWorkoutPlan(it, false) }
+    require(plans.isNotEmpty()) { "Il JSON non contiene schede" }
+    require(plans.sumOf { p -> p.exercises.sumOf { it.sets.size } } <= 10000) { "Troppe serie nel file" }
+    val byName = plans.flatMap { it.exercises }.associateBy { normalizedName(it.name) }
+    // A Gym Tracker export uses a history object keyed by lower-case exercise name.
+    // A BODYBUILDING PRO export instead has an exact list of dated records.
+    val storedHistory = root.optJSONArray("historyEntries")
+    val importedHistory = if (storedHistory != null) decodeHistoryEntries(storedHistory) else buildList {
+        val history = root.optJSONObject("history")
+        if (history != null) {
+            val keys = history.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val name = byName[normalizedName(key)]?.name ?: key.take(250)
+                history.getJSONArray(key).objects(20000).forEach { row ->
+                    val weight = row.limited("weight", 50)
+                    val reps = row.limited("reps", 50)
+                    add(LogEntry(name, if (weight.isBlank()) "—" else "$weight kg",
+                        if (reps.isBlank()) "" else "$reps reps", row.limited("date", 100)))
+                }
+                require(size <= 20000) { "Storico troppo grande" }
+            }
+        }
+    }
+    val extra = root.optJSONArray("catalog")?.objects(4000)?.map { decodeWorkoutExercise(it, false).template() } ?: emptyList()
+    return ImportPreview(plans, importedHistory, extra)
+}
+
+private fun readWorkoutFile(ctx: Context, uri: android.net.Uri): ImportPreview {
+    val stream = ctx.contentResolver.openInputStream(uri) ?: error("Impossibile aprire il file")
+    val bytes = stream.use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            if (n == 0) continue
+            require(out.size() + n <= 10_000_000) { "Il file supera 10 MB" }
+            out.write(buffer, 0, n)
+        }
+        out.toByteArray()
+    }
+    return parseWorkoutImport(bytes.toString(Charsets.UTF_8))
+}
+
+private class WorkoutStore(context: Context) {
+    private val prefs = context.getSharedPreferences("bbpro", Context.MODE_PRIVATE)
+    private val key = "workout_data_v13"
+    var data by mutableStateOf(load())
+        private set
+    val active: WorkoutPlan get() = data.plans.firstOrNull { it.id == data.active } ?: data.plans.first()
+    private fun load(): WorkoutData {
+        val saved = prefs.getString(key, null)
+        if (!saved.isNullOrBlank()) {
+            try {
+                val root = JSONObject(saved)
+                val plans = root.getJSONArray("workouts").objects(500).map { decodeWorkoutPlan(it, true) }
+                require(plans.isNotEmpty())
+                val catalog = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
+                return WorkoutData(plans, root.stringValue("active", plans.first().id), catalog,
+                    decodeHistoryEntries(root.getJSONArray("historyEntries")))
+            } catch (_: Exception) {
+                // Keep a copy of a damaged state rather than silently deleting it.
+                prefs.edit().putString("workout_data_v13_recovery", saved).apply()
+            }
+        }
+        val legacyRoutine = decodeExercises(prefs.getString("routines", DEFAULT_ROUTINE) ?: DEFAULT_ROUTINE).map(::fromBasic)
+        val plan = WorkoutPlan(name = prefs.getString("routine_name", "Scheda A - Upper Body") ?: "Scheda A - Upper Body",
+            exercises = legacyRoutine)
+        val legacyCatalog = decodeExercises(prefs.getString("exercise_catalog", "") ?: "").map(::fromBasic)
+        return WorkoutData(listOf(plan), plan.id, (baseCatalog() + legacyCatalog + legacyRoutine.map { it.template() }).uniqueNames(),
+            decodeLogs(prefs.getString("logs", "") ?: ""))
+    }
+    private fun save(next: WorkoutData) {
+        data = next
+        prefs.edit().putString(key, next.json().toString()).apply()
+    }
+    fun checkpoint() { save(data) }
+    fun select(id: String) {
+        if (data.plans.any { it.id == id }) save(data.copy(active = id))
+    }
+    fun replacePlan(plan: WorkoutPlan) {
+        if (data.plans.any { it.id == plan.id }) save(data.copy(plans = data.plans.map { if (it.id == plan.id) plan else it }))
+    }
+    fun editExercise(id: String, transform: (WorkoutExercise) -> WorkoutExercise) {
+        val p = active
+        replacePlan(p.copy(exercises = p.exercises.map { if (it.id == id) transform(it) else it }))
+    }
+    fun create(name: String, day: String) {
+        val p = WorkoutPlan(name = name.trim().take(250), day = day.trim().take(100))
+        save(data.copy(plans = data.plans + p, active = p.id))
+    }
+    fun duplicate() {
+        val copy = active.copy(id = newId(), name = (active.name + " (copia)").take(250),
+            exercises = active.exercises.map { it.newSession().copy(id = newId()) })
+        save(data.copy(plans = data.plans + copy, active = copy.id))
+    }
+    fun deletePlan() {
+        val remaining = data.plans.filterNot { it.id == active.id }.ifEmpty { listOf(WorkoutPlan(name = "Nuova scheda")) }
+        save(data.copy(plans = remaining, active = remaining.first().id))
+    }
+    fun newSession() {
+        replacePlan(active.copy(exercises = active.exercises.map { it.newSession() }))
+    }
+    fun addExercise(exercise: Exercise): Boolean {
+        val p = active
+        if (p.exercises.any { normalizedName(it.name) == normalizedName(exercise.name) }) return false
+        val template = data.catalog.firstOrNull { normalizedName(it.name) == normalizedName(exercise.name) } ?: fromBasic(exercise)
+        val new = template.template()
+        save(data.copy(plans = data.plans.map { if (it.id == p.id) p.copy(exercises = p.exercises + new) else it },
+            catalog = (data.catalog + template.template()).uniqueNames()))
+        return true
+    }
+    fun editVideo(id: String, video: String) {
+        val url = safeHttps(video) ?: ""
+        val p = active
+        val e = p.exercises.firstOrNull { it.id == id } ?: return
+        val changed = e.copy(video = url)
+        save(data.copy(plans = data.plans.map { if (it.id == p.id) p.copy(exercises = p.exercises.map { x -> if (x.id == id) changed else x }) else it },
+            catalog = (listOf(changed.template()) + data.catalog).uniqueNames()))
+    }
+    fun removeExercise(id: String) { replacePlan(active.copy(exercises = active.exercises.filterNot { it.id == id })) }
+    fun moveExercise(id: String, delta: Int) {
+        val p = active
+        val index = p.exercises.indexOfFirst { it.id == id }
+        val to = index + delta
+        if (index < 0 || to !in p.exercises.indices) return
+        val changed = p.exercises.toMutableList()
+        val e = changed.removeAt(index)
+        changed.add(to, e)
+        replacePlan(p.copy(exercises = changed))
+    }
+    fun updateSet(id: String, index: Int, change: (WorkoutSet) -> WorkoutSet) {
+        editExercise(id) { e -> e.copy(sets = e.sets.mapIndexed { i, row -> if (i == index) change(row) else row }) }
+    }
+    fun finishSet(id: String, index: Int, checked: Boolean) {
+        val p = active
+        val e = p.exercises.firstOrNull { it.id == id } ?: return
+        val old = e.sets.getOrNull(index) ?: return
+        if (checked && old.reps.isBlank()) return
+        val shouldLog = checked && !old.logged
+        val row = old.copy(done = checked, logged = old.logged || checked)
+        val nextPlan = p.copy(exercises = p.exercises.map { if (it.id == id) it.copy(sets = it.sets.mapIndexed { i, r -> if (i == index) row else r }) else it })
+        val updatedHistory = if (shouldLog) data.history + makeLog(e.name, old.weight, old.reps) else data.history
+        save(data.copy(plans = data.plans.map { if (it.id == p.id) nextPlan else it }, history = updatedHistory))
+    }
+    private fun makeLog(name: String, weight: String, reps: String): LogEntry {
+        val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date())
+        return LogEntry(name, if (weight.isBlank()) "—" else "${weight.trim()} kg", "${reps.trim()} reps", date)
+    }
+    fun log(name: String, weight: String, reps: String) {
+        save(data.copy(history = data.history + makeLog(name, weight, reps)))
+    }
+    fun import(preview: ImportPreview) {
+        // Each confirmed import adds independently editable copies. The old
+        // routine, edits and history are never replaced by an import.
+        require(data.plans.size + preview.plans.size <= 500) { "Troppe schede" }
+        val added = preview.plans.map { p -> p.copy(id = newId(), exercises = p.exercises.map { it.copy(id = newId()) }) }
+        val templates = (preview.extraCatalog + added.flatMap { it.exercises }.map { it.template() })
+        val history = (data.history + preview.history).distinctBy {
+            listOf(normalizedName(it.exercise), it.kg, it.reps, it.date)
+        }.sortedBy { logDateMillis(it.date) }
+        require(history.size <= 20000) { "Storico troppo grande" }
+        save(data.copy(plans = data.plans + added, active = added.first().id,
+            catalog = (templates + data.catalog).uniqueNames(), history = history))
+    }
+    fun exportText(): String = data.json().toString(2)
+    fun restore(backup: WorkoutData) {
+        val activeId = backup.active.takeIf { id -> backup.plans.any { it.id == id } } ?: backup.plans.first().id
+        val next = backup.copy(active = activeId)
+        val ok = prefs.edit().remove("routines").remove("routine_name").remove("logs")
+            .remove("exercise_catalog").remove("workout_data_v13_recovery").putString(key, next.json().toString()).commit()
+        check(ok) { "Impossibile salvare il backup nel telefono" }
+        data = next
+    }
+    fun clearAll() {
+        val clean = WorkoutPlan(name = "Nuova scheda")
+        val next = WorkoutData(listOf(clean), clean.id, baseCatalog(), emptyList())
+        // Clear old 1.1/1.2 preferences too, preventing a migration from
+        // resurrecting erased loads and routines on the next launch.
+        val ok = prefs.edit().clear().putString(key, next.json().toString()).commit()
+        check(ok) { "Impossibile completare il ripristino" }
+        data = next
+    }
+}
+private fun logDateMillis(value: String): Long {
+    return runCatching { java.time.Instant.parse(value).toEpochMilli() }.getOrElse {
+        runCatching { SimpleDateFormat("dd/MM/yyyy", Locale.ITALY).parse(value)?.time ?: 0L }.getOrDefault(0L)
+    }
+}
+private fun displayLogDate(value: String): String {
+    return runCatching {
+        val source = java.time.Instant.parse(value)
+        java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm", Locale.ITALY)
+            .withZone(java.time.ZoneId.systemDefault()).format(source)
+    }.getOrDefault(value)
+}
+
+// --- Detailed workout screens ---
+private var muscleBitmap: androidx.compose.ui.graphics.ImageBitmap? = null
+
+@Composable
+private fun MusclePicture(tile: Int, modifier: Modifier = Modifier.size(64.dp)) {
+    val ctx = LocalContext.current
+    val atlas = remember(ctx) {
+        val id = ctx.resources.getIdentifier("muscle_atlas", "drawable", ctx.packageName)
+        muscleBitmap ?: (if (id != 0) BitmapFactory.decodeResource(ctx.resources, id)?.asImageBitmap() else null).also { muscleBitmap = it }
+    }
+    Box(modifier.clip(RoundedCornerShape(12.dp)).background(PanelLight), contentAlignment = Alignment.Center) {
+        if (atlas != null && tile in 0..11) {
+            val w = atlas.width / 4
+            val h = atlas.height / 3
+            val painter = remember(atlas, tile) {
+                BitmapPainter(atlas, srcOffset = IntOffset(tile % 4 * w, tile / 4 * h), srcSize = IntSize(w, h))
+            }
+            Image(painter, contentDescription = "Illustrazione del gruppo muscolare", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        } else Icon(Icons.Default.FitnessCenter, null, tint = Gold, modifier = Modifier.size(28.dp))
+    }
+}
+
+@Composable
+private fun PlanNameDialog(initialName: String, initialDay: String, isNew: Boolean, dismiss: () -> Unit, save: (String, String) -> Unit) {
+    var name by remember { mutableStateOf(initialName) }
+    var day by remember { mutableStateOf(initialDay) }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(if (isNew) "Nuova scheda" else "Modifica scheda") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(name, { name = it.take(250) }, label = { Text("Nome scheda") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(day, { day = it.take(100) }, label = { Text("Giorno (facoltativo)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            }
+        }, confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { save(name.trim(), day.trim()); dismiss() }) { Text("Salva") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Annulla") } })
+}
+
+@Composable
+private fun WorkoutPlansScreen(
+    store: WorkoutStore, timer: RestSnapshot, onBrowse: () -> Unit,
+    onPdf: () -> Unit, onImport: () -> Unit, onBackup: () -> Unit,
+    onStartRest: (Int) -> Unit, onOpenTimer: () -> Unit, onErase: () -> Unit
+) {
+    val state = store.data
+    val plan = store.active
+    var selectPlan by remember { mutableStateOf(false) }
+    var create by remember { mutableStateOf(false) }
+    var edit by remember { mutableStateOf(false) }
+    var resetSession by remember { mutableStateOf(false) }
+    var deletePlan by remember { mutableStateOf(false) }
+    var erase by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
+    val total = plan.exercises.sumOf { it.sets.size }
+    val completed = plan.exercises.sumOf { e -> e.sets.count { it.done } }
+    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(11.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Allenamenti", color = White, fontSize = 29.sp, fontWeight = FontWeight.Black)
+                    Text("${state.plans.size} schede salvate sul telefono", color = Muted, fontSize = 13.sp)
+                }
+                OutlinedButton(onClick = { settings = true }) {
+                    Icon(Icons.Default.Settings, "Gestisci backup e dati personali", tint = Gold, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp)); Text("Dati")
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GoldButton("Importa JSON", Icons.Default.List, onImport, Modifier.weight(1f))
+                OutlinedButton(onClick = { create = true }, modifier = Modifier.weight(1f).heightIn(min = 52.dp), shape = RoundedCornerShape(13.dp)) {
+                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); Text("Nuova scheda")
+                }
+            }
+        }
+        item {
+            ProCard(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().clickable { selectPlan = true }, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(plan.day.ifBlank { "SCHEDA ATTIVA" }, color = Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text(plan.name, color = White, fontSize = 19.sp, fontWeight = FontWeight.Bold, lineHeight = 24.sp)
+                    }
+                    Icon(Icons.Default.ExpandMore, "Scegli scheda", tint = Gold)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Metric("Esercizi", plan.exercises.size.toString(), Modifier.weight(1f))
+                    Metric("Serie completate", "$completed/$total", Modifier.weight(1f))
+                }
+                if (total > 0) {
+                    LinearProgressIndicator(progress = completed.toFloat() / total, modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                        color = Gold, trackColor = Line)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { edit = true }) { Text("Modifica") }
+                    TextButton(onClick = { store.duplicate() }) { Text("Duplica") }
+                    IconButton(onClick = { deletePlan = true }) { Icon(Icons.Default.Delete, "Elimina scheda", tint = Muted) }
+                }
+                if (total > 0) {
+                    OutlinedButton(onClick = { resetSession = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Nuova sessione")
+                    }
+                    TextButton(onClick = onPdf, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.PictureAsPdf, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Esporta scheda in PDF")
+                    }
+                }
+            }
+        }
+        if (timer.running || timer.paused) item {
+            Surface(onClick = onOpenTimer, color = Gold.copy(alpha = .12f), shape = RoundedCornerShape(15.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Timer, null, tint = Gold); Spacer(Modifier.width(9.dp))
+                    Text(if (timer.running) "Recupero in corso" else "Recupero in pausa", color = White, modifier = Modifier.weight(1f))
+                    Text(formatTime(timer.remainingSeconds), color = Gold, fontSize = 23.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Esercizi", modifier = Modifier.weight(1f), color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onBrowse) { Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp)); Text("Aggiungi esercizio") }
+            }
+        }
+        if (plan.exercises.isEmpty()) item {
+            EmptyCard(Icons.Default.FitnessCenter, "Scheda vuota", "Importa il tuo JSON o aggiungi gli esercizi dall’archivio.")
+        }
+        items(plan.exercises, key = { it.id }) { ex ->
+            DetailedExerciseCard(ex, timer.running, { onStartRest(ex.rest) },
+                onSetEdit = { i, change -> store.updateSet(ex.id, i, change) },
+                onMark = { i, done -> store.finishSet(ex.id, i, done) },
+                onAddSet = { store.editExercise(ex.id) { e -> if (e.sets.size >= 100) e else e.copy(sets = e.sets + WorkoutSet()) } },
+                onRemoveSet = { i -> store.editExercise(ex.id) { e -> if (e.sets.size <= 1) e else e.copy(sets = e.sets.filterIndexed { k, _ -> k != i }) } },
+                onMove = { d -> store.moveExercise(ex.id, d) },
+                onDelete = { store.removeExercise(ex.id) },
+                onChangeVideo = { url -> store.editVideo(ex.id, url) },
+                onDetails = { target, note, rest -> store.editExercise(ex.id) { it.copy(target = target, note = note, rest = rest) } })
+        }
+    }
+    if (selectPlan) AlertDialog(onDismissRequest = { selectPlan = false }, title = { Text("Scegli allenamento") },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 380.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                items(state.plans, key = { it.id }) { p ->
+                    Surface(onClick = { store.select(p.id); selectPlan = false }, shape = RoundedCornerShape(12.dp),
+                        color = if (p.id == plan.id) Gold.copy(alpha = .12f) else PanelLight, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(p.day.ifBlank { "Scheda" }, color = Gold, fontSize = 11.sp)
+                            Text(p.name, color = White, fontWeight = FontWeight.Bold)
+                            Text("${p.exercises.size} esercizi", color = Muted, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }, confirmButton = { TextButton(onClick = { selectPlan = false }) { Text("Chiudi") } })
+    if (create) PlanNameDialog("", "", true, { create = false }, store::create)
+    if (edit) PlanNameDialog(plan.name, plan.day, false, { edit = false }) { name, day -> store.replacePlan(plan.copy(name = name, day = day)) }
+    if (resetSession) AlertDialog(onDismissRequest = { resetSession = false }, title = { Text("Iniziare una nuova sessione?") },
+        text = { Text("Le spunte vengono azzerate. I carichi e le ripetizioni restano come riferimento e lo storico non viene cancellato.") },
+        confirmButton = { TextButton(onClick = { store.newSession(); resetSession = false }) { Text("Nuova sessione") } },
+        dismissButton = { TextButton(onClick = { resetSession = false }) { Text("Annulla") } })
+    if (deletePlan) AlertDialog(onDismissRequest = { deletePlan = false }, title = { Text("Eliminare questa scheda?") },
+        text = { Text("La scheda e le serie correnti vengono rimosse. Gli esercizi nell’archivio e i risultati già registrati restano disponibili.") },
+        confirmButton = { TextButton(onClick = { store.deletePlan(); deletePlan = false }) { Text("Elimina", color = Red) } },
+        dismissButton = { TextButton(onClick = { deletePlan = false }) { Text("Annulla") } })
+    if (settings) AlertDialog(onDismissRequest = { settings = false }, title = { Text("Backup e dati") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Conserva il backup in una cartella o un servizio esterno al telefono. Potrai recuperarlo dopo una reinstallazione.")
+                GoldButton("Esporta backup JSON", Icons.Default.Check, { settings = false; onBackup() }, Modifier.fillMaxWidth())
+                OutlinedButton(onClick = { settings = false; onImport() }, modifier = Modifier.fillMaxWidth()) { Text("Importa / ripristina JSON") }
+                Separator()
+                TextButton(onClick = { settings = false; erase = true }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Delete, null, tint = Red); Spacer(Modifier.width(8.dp))
+                    Text("Cancella tutti i dati personali", color = Red)
+                }
+            }
+        }, confirmButton = { TextButton(onClick = { settings = false }) { Text("Chiudi") } })
+    if (erase) {
+        var accept by remember { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { erase = false }, title = { Text("Ripristinare l’app?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Cancella definitivamente tutte le schede e gli esercizi personalizzati, i carichi, le serie e lo storico salvati nell’app. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = accept, onCheckedChange = { accept = it })
+                        Text("Ho un backup o accetto di perdere i dati.", modifier = Modifier.weight(1f))
+                    }
+                }
+            }, confirmButton = { TextButton(enabled = accept, onClick = { erase = false; onErase() }) { Text("Cancella definitivamente", color = Red) } },
+            dismissButton = { TextButton(onClick = { erase = false }) { Text("Annulla") } })
+    }
+}
+
+@Composable
+private fun DetailedExerciseCard(
+    ex: WorkoutExercise, timerRunning: Boolean, onStart: () -> Unit,
+    onSetEdit: (Int, (WorkoutSet) -> WorkoutSet) -> Unit, onMark: (Int, Boolean) -> Unit,
+    onAddSet: () -> Unit, onRemoveSet: (Int) -> Unit, onMove: (Int) -> Unit,
+    onDelete: () -> Unit, onChangeVideo: (String) -> Unit,
+    onDetails: (String, String, Int) -> Unit
+) {
+    var expanded by remember(ex.id) { mutableStateOf(false) }
+    var showImage by remember { mutableStateOf(false) }
+    var showVideo by remember { mutableStateOf(false) }
+    var editVideo by remember { mutableStateOf(false) }
+    var editDetails by remember { mutableStateOf(false) }
+    var remove by remember { mutableStateOf(false) }
+    var removeSet by remember { mutableStateOf<Int?>(null) }
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = Panel, border = BorderStroke(1.dp, Line)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.clickable { showImage = true }) { MusclePicture(ex.tile) }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f).clickable { expanded = !expanded }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(ex.name, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold, lineHeight = 20.sp)
+                    Text(ex.focus, color = Gold, fontSize = 12.sp)
+                    Text("${ex.sets.count { it.done }}/${ex.sets.size} serie · rec. ${formatTime(ex.rest)}", color = Muted, fontSize = 12.sp)
+                }
+                IconButton(onClick = { expanded = !expanded }) {
+                    Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, if (expanded) "Comprimi" else "Apri serie", tint = Gold)
+                }
+            }
+            if (expanded) {
+                Separator()
+                if (ex.note.isNotBlank()) Text(ex.note, color = Muted, fontSize = 13.sp, lineHeight = 18.sp)
+                else Text("Obiettivo: ${ex.target} rip.", color = Muted, fontSize = 13.sp)
+                if (ex.video.isNotBlank()) {
+                    OutlinedButton(onClick = { showVideo = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Default.PlayArrow, null, tint = Gold, modifier = Modifier.size(23.dp)); Spacer(Modifier.width(8.dp))
+                        Text("Video dimostrativo", color = Gold)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Serie", fontSize = 11.sp, color = Muted, modifier = Modifier.width(27.dp))
+                    Text("Carico (kg)", fontSize = 11.sp, color = Muted, modifier = Modifier.weight(1f))
+                    Text("Rip. / durata", fontSize = 11.sp, color = Muted, modifier = Modifier.weight(1f))
+                    Text("Fatto", fontSize = 11.sp, color = Gold, modifier = Modifier.width(47.dp))
+                }
+                ex.sets.forEachIndexed { index, set ->
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(if (set.done) Gold.copy(alpha = .075f) else PanelLight).padding(horizontal = 4.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text((index + 1).toString(), color = Gold, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(22.dp))
+                        OutlinedTextField(set.weight, { v -> onSetEdit(index) { it.copy(weight = v.take(50)) } },
+                            modifier = Modifier.weight(1f), singleLine = true,
+                            placeholder = { Text("—", fontSize = 12.sp) }, enabled = !set.done,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text), textStyle = LocalTextStyle.current.copy(fontSize = 14.sp))
+                        OutlinedTextField(set.reps, { v -> onSetEdit(index) { it.copy(reps = v.take(50)) } },
+                            modifier = Modifier.weight(1f), singleLine = true,
+                            placeholder = { Text("—", fontSize = 12.sp) }, enabled = !set.done,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text), textStyle = LocalTextStyle.current.copy(fontSize = 14.sp))
+                        Checkbox(checked = set.done, enabled = set.done || set.reps.isNotBlank(), onCheckedChange = { onMark(index, it) },
+                            modifier = Modifier.size(38.dp))
+                    }
+                }
+                Text("Spunta per registrare la serie. Correzioni successive non modificano i risultati già registrati.", fontSize = 11.sp, color = Muted)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = onAddSet, enabled = ex.sets.size < 100) { Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(3.dp)); Text("Aggiungi serie") }
+                    TextButton(onClick = { removeSet = ex.sets.lastIndex }, enabled = ex.sets.size > 1) { Text("Rimuovi ultima") }
+                }
+                GoldButton(if (timerRunning) "Apri recupero" else "Avvia recupero ${formatTime(ex.rest)}",
+                    Icons.Default.Timer, onStart, Modifier.fillMaxWidth())
+                Separator()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    IconButton(onClick = { onMove(-1) }) { Icon(Icons.Default.KeyboardArrowUp, "Sposta sopra", tint = Muted) }
+                    IconButton(onClick = { onMove(1) }) { Icon(Icons.Default.KeyboardArrowDown, "Sposta sotto", tint = Muted) }
+                    IconButton(onClick = { editDetails = true }) { Icon(Icons.Default.Edit, "Modifica note e recupero", tint = Gold) }
+                    IconButton(onClick = { editVideo = true }) { Icon(Icons.Default.Edit, "Modifica link video", tint = Gold) }
+                    IconButton(onClick = { remove = true }) { Icon(Icons.Default.Delete, "Rimuovi esercizio", tint = Red) }
+                }
+            }
+        }
+    }
+    if (showImage) AlertDialog(onDismissRequest = { showImage = false }, title = { Text(ex.focus) },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            MusclePicture(ex.tile, Modifier.fillMaxWidth().aspectRatio(1f))
+            Text(ex.name, color = White)
+            Text("Illustrazione indicativa del gruppo muscolare principale.", fontSize = 12.sp, color = Muted)
+        } }, confirmButton = { TextButton(onClick = { showImage = false }) { Text("Chiudi") } })
+    if (showVideo) WorkoutVideoDialog(ex.name, ex.video) { showVideo = false }
+    if (editVideo) {
+        var url by remember { mutableStateOf(ex.video) }
+        AlertDialog(onDismissRequest = { editVideo = false }, title = { Text("Link video") },
+            text = { OutlinedTextField(url, { url = it.take(2000) }, label = { Text("URL HTTPS") }, modifier = Modifier.fillMaxWidth()) },
+            confirmButton = { TextButton(enabled = url.isBlank() || safeHttps(url) != null, onClick = { onChangeVideo(url); editVideo = false }) { Text("Salva") } },
+            dismissButton = { TextButton(onClick = { editVideo = false }) { Text("Annulla") } })
+    }
+    if (editDetails) {
+        var target by remember { mutableStateOf(ex.target) }
+        var note by remember { mutableStateOf(ex.note) }
+        var rest by remember { mutableStateOf(ex.rest.toString()) }
+        AlertDialog(onDismissRequest = { editDetails = false }, title = { Text("Modifica esercizio") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                OutlinedTextField(target, { target = it.take(100) }, label = { Text("Ripetizioni obiettivo") })
+                OutlinedTextField(note, { note = it.take(2500) }, label = { Text("Note") }, maxLines = 5)
+                OutlinedTextField(rest, { rest = it.take(4) }, label = { Text("Recupero (secondi)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            } }, confirmButton = { TextButton(enabled = (rest.toIntOrNull() ?: 0) in 1..3600,
+                onClick = { onDetails(target, note, rest.toInt()); editDetails = false }) { Text("Salva") } },
+            dismissButton = { TextButton(onClick = { editDetails = false }) { Text("Annulla") } })
+    }
+    if (remove) AlertDialog(onDismissRequest = { remove = false }, title = { Text("Rimuovere l’esercizio?") },
+        text = { Text("Viene rimosso dalla scheda, non dall’archivio. I risultati registrati restano nello storico.") },
+        confirmButton = { TextButton(onClick = { remove = false; onDelete() }) { Text("Rimuovi", color = Red) } },
+        dismissButton = { TextButton(onClick = { remove = false }) { Text("Annulla") } })
+    if (removeSet != null) AlertDialog(onDismissRequest = { removeSet = null }, title = { Text("Rimuovere l’ultima serie?") },
+        text = { Text("Il risultato già registrato resta nello storico.") },
+        confirmButton = { TextButton(onClick = { removeSet?.let(onRemoveSet); removeSet = null }) { Text("Rimuovi", color = Red) } },
+        dismissButton = { TextButton(onClick = { removeSet = null }) { Text("Annulla") } })
+}
+
+// The player receives only a validated YouTube ID, never raw imported HTML.
+// No local file/content access and no JavaScript bridge to app data.
+@Composable
+private fun WorkoutVideoDialog(title: String, video: String, close: () -> Unit) {
+    val ctx = LocalContext.current
+    val id = remember(video) { youtubeId(video) }
+    val safe = remember(video) { safeHttps(video) }
+    val openExternal = {
+        if (safe != null) runCatching {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(safe)))
+        }.onFailure { Toast.makeText(ctx, "Nessuna app disponibile per aprire il video", Toast.LENGTH_SHORT).show() }
+        Unit
+    }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxWidth(.94f), color = Panel, shape = RoundedCornerShape(20.dp), border = BorderStroke(1.dp, Line)) {
+            Column(Modifier.padding(14.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    IconButton(onClick = close) { Icon(Icons.Default.Close, "Chiudi video", tint = Gold) }
+                }
+                if (id != null) {
+                    YouTubeWorkoutPlayer(id, Modifier.fillMaxWidth().height(if ("shorts/" in video) 330.dp else 220.dp).clip(RoundedCornerShape(11.dp)))
+                    Text("Se il proprietario del video non permette la riproduzione integrata, aprilo su YouTube.", color = Muted, fontSize = 12.sp)
+                } else Text("Il servizio di questo link non supporta il player integrato. Puoi aprirlo nel browser.", color = Muted)
+                OutlinedButton(enabled = safe != null, onClick = openExternal, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.ArrowForward, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                    Text(if (id != null) "Apri su YouTube" else "Apri link")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun YouTubeWorkoutPlayer(id: String, modifier: Modifier) {
+    val ctx = LocalContext.current
+    val player = remember(ctx, id) {
+        android.webkit.WebView(ctx).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.setSupportMultipleWindows(false)
+            webChromeClient = android.webkit.WebChromeClient()
+            webViewClient = object : android.webkit.WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): Boolean {
+                    // The player is embedded in local generated HTML. Block
+                    // main-frame departures and non-HTTPS schemes.
+                    return !request.url.scheme.equals("https", true) || request.isForMainFrame
+                }
+            }
+            val origin = "https://" + ctx.packageName.lowercase(Locale.US)
+            val encodedOrigin = android.net.Uri.encode(origin)
+            val html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body{height:100%;margin:0;background:#000;overflow:hidden}iframe{width:100%;height:100%;border:0}</style></head><body><iframe title="Video YouTube" src="https://www.youtube.com/embed/$id?playsinline=1&amp;rel=0&amp;origin=$encodedOrigin" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></body></html>"""
+            loadDataWithBaseURL(origin + "/", html, "text/html", "UTF-8", null)
+        }
+    }
+    DisposableEffect(player, ctx) {
+        var ownerContext: Context = ctx
+        while (ownerContext is android.content.ContextWrapper && ownerContext !is ComponentActivity) {
+            val next = (ownerContext as android.content.ContextWrapper).baseContext
+            if (next === ownerContext) break
+            ownerContext = next
+        }
+        val lifecycle = (ownerContext as? ComponentActivity)?.lifecycle
+        val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
+            override fun onPause(owner: androidx.lifecycle.LifecycleOwner) { player.onPause() }
+            override fun onResume(owner: androidx.lifecycle.LifecycleOwner) { player.onResume() }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose { lifecycle?.removeObserver(observer) }
+    }
+    AndroidView(factory = { player }, modifier = modifier, onRelease = { view ->
+        view.onPause()
+        view.stopLoading()
+        (view.parent as? android.view.ViewGroup)?.removeView(view)
+        view.destroy()
+    })
 }
