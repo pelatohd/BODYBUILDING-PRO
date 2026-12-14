@@ -56,7 +56,7 @@ fun BodybuildingPro() {
     var tab by remember { mutableStateOf(0) }
     var routineName by remember { mutableStateOf("Scheda A - Upper Body") }
     var selectedMuscle by remember { mutableStateOf("Petto") }
-    var routines by remember { mutableStateOf(prefs.getString("routines", "Panca piana|Petto|🏋️|4|8-10;Croci manubri|Petto|💪|3|12;Lat machine|Schiena|🦾|4|10;Rematore|Schiena|🏋️|3|10;Squat|Gambe|🦵|4|8-10;Leg press|Gambe|🦵|3|12;Shoulder press|Spalle|🏋️|3|10;Curl bilanciere|Bicipiti|💪|3|10;Push down|Tricipiti|💪|3|12;Crunch|Addominali|🔥|3|15")!! })
+    var routines by remember { mutableStateOf(prefs.getString("routines", "Panca piana|Petto|🏋️|4|8-10;Croci manubri|Petto|💪|3|12;Lat machine|Schiena|🦾|4|10;Rematore|Schiena|🏋️|3|10;Squat|Gambe|🦵|4|8-10;Leg press|Gambe|🦵|3|12;Shoulder press|Spalle|🏋️|3|10;Curl bilanciere|Bicipiti|💪|3|10;Push down|Tricipiti|💪|3|12;Crunch|Addominali|🔥|3|15")!!) }
     var logs by remember { mutableStateOf(prefs.getString("logs", "")!!) }
     var newExercise by remember { mutableStateOf("") }
     var kg by remember { mutableStateOf("") }
