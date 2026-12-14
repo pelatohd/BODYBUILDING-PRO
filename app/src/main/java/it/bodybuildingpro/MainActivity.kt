@@ -85,7 +85,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.4 — Premium black & gold.
+// BODYBUILDING PRO 1.4.1 — Premium black & gold; correzione player video.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -2115,13 +2115,15 @@ private fun DetailedExerciseCard(
         dismissButton = { TextButton(onClick = { removeSet = null }) { Text("Annulla") } })
 }
 
-// The player receives only a validated YouTube ID, never raw imported HTML.
-// No local file/content access and no JavaScript bridge to app data.
+// Only validated YouTube IDs are used inside the player. No arbitrary imported
+// HTML, local file/content access, or JavaScript bridge to the native app.
 @Composable
 private fun WorkoutVideoDialog(title: String, video: String, close: () -> Unit) {
     val ctx = LocalContext.current
     val id = remember(video) { youtubeId(video) }
     val safe = remember(video) { safeHttps(video) }
+    var alternate by remember(video) { mutableStateOf(false) }
+    var attempt by remember(video) { mutableStateOf(0) }
     val openExternal = {
         if (safe != null) runCatching {
             ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(safe)))
@@ -2136,11 +2138,31 @@ private fun WorkoutVideoDialog(title: String, video: String, close: () -> Unit) 
                     IconButton(onClick = close) { Icon(Icons.Default.Close, "Chiudi video", tint = Gold) }
                 }
                 if (id != null) {
-                    YouTubeWorkoutPlayer(id, Modifier.fillMaxWidth().height(if ("shorts/" in video) 330.dp else 220.dp).clip(RoundedCornerShape(11.dp)))
-                    Text("Se il proprietario del video non permette la riproduzione integrata, aprilo su YouTube.", color = Muted, fontSize = 12.sp)
+                    // Recreate the WebView when retrying or switching embed method.
+                    // No Compose clipping layer over the hardware-rendered video.
+                    key(id, alternate, attempt) {
+                        YouTubeWorkoutPlayer(
+                            id = id,
+                            alternate = alternate,
+                            modifier = Modifier.fillMaxWidth().height(if ("shorts/" in video) 330.dp else 220.dp)
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { attempt++ }) {
+                            Icon(Icons.Default.Refresh, null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Riprova", color = Gold)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { alternate = !alternate }) {
+                            Text(if (alternate) "Player principale" else "Player alternativo", color = Gold)
+                        }
+                    }
+                    Text("Se il video resta nero, prova l’altro player. Se YouTube non autorizza la riproduzione integrata, apri il video originale.", color = Muted, fontSize = 12.sp)
                 } else Text("Il servizio di questo link non supporta il player integrato. Puoi aprirlo nel browser.", color = Muted)
                 OutlinedButton(enabled = safe != null, onClick = openExternal, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.ArrowForward, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                    Icon(Icons.Default.ArrowForward, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(if (id != null) "Apri su YouTube" else "Apri link")
                 }
             }
@@ -2149,9 +2171,17 @@ private fun WorkoutVideoDialog(title: String, video: String, close: () -> Unit) 
 }
 
 @Composable
-private fun YouTubeWorkoutPlayer(id: String, modifier: Modifier) {
+private fun YouTubeWorkoutPlayer(id: String, alternate: Boolean, modifier: Modifier) {
     val ctx = LocalContext.current
-    val player = remember(ctx, id) {
+    var loading by remember(id, alternate) { mutableStateOf(true) }
+    var problem by remember(id, alternate) { mutableStateOf<String?>(null) }
+    var slow by remember(id, alternate) { mutableStateOf(false) }
+    val origin = "https://" + ctx.packageName.lowercase(Locale.US)
+    // The direct embed sends the app ID as Referer, as documented by YouTube
+    // for Android WebViews without a containing HTML page.
+    val directUrl = "https://www.youtube-nocookie.com/embed/$id?playsinline=1&rel=0"
+    val allowedHosts = setOf("www.youtube-nocookie.com", "youtube-nocookie.com", "www.youtube.com", "youtube.com")
+    val player = remember(ctx, id, alternate) {
         android.webkit.WebView(ctx).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
             settings.javaScriptEnabled = true
@@ -2160,20 +2190,63 @@ private fun YouTubeWorkoutPlayer(id: String, modifier: Modifier) {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
             settings.setSupportMultipleWindows(false)
-            webChromeClient = android.webkit.WebChromeClient()
-            webViewClient = object : android.webkit.WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): Boolean {
-                    // The player is embedded in local generated HTML. Block
-                    // main-frame departures and non-HTTPS schemes.
-                    return !request.url.scheme.equals("https", true) || request.isForMainFrame
+            webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onProgressChanged(view: android.webkit.WebView, newProgress: Int) {
+                    if (newProgress >= 100 && problem == null) loading = false
                 }
             }
-            val origin = "https://" + ctx.packageName.lowercase(Locale.US)
-            val encodedOrigin = android.net.Uri.encode(origin)
-            val html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body{height:100%;margin:0;background:#000;overflow:hidden}iframe{width:100%;height:100%;border:0}</style></head><body><iframe title="Video YouTube" src="https://www.youtube.com/embed/$id?playsinline=1&amp;rel=0&amp;origin=$encodedOrigin" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></body></html>"""
-            loadDataWithBaseURL(origin + "/", html, "text/html", "UTF-8", null)
+            webViewClient = object : android.webkit.WebViewClient() {
+                override fun onPageFinished(view: android.webkit.WebView, url: String) {
+                    loading = false
+                }
+                override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): Boolean {
+                    val uri = request.url
+                    if (!uri.scheme.equals("https", true)) return true
+                    if (!request.isForMainFrame) return false
+                    // Allow the embedded player itself; links intentionally
+                    // selected by the user can open in their usual browser/app.
+                    val host = uri.host?.lowercase(Locale.US)
+                    if (host != null && host in allowedHosts && uri.pathSegments.firstOrNull() == "embed" &&
+                        uri.pathSegments.getOrNull(1) == id) return false
+                    if (alternate && uri.toString() == "$origin/") return false
+                    if (request.hasGesture()) {
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            .onFailure { Toast.makeText(ctx, "Impossibile aprire il link", Toast.LENGTH_SHORT).show() }
+                    } else {
+                        loading = false
+                        problem = "Il player richiede una pagina esterna. Puoi riprovare o aprire il video su YouTube."
+                    }
+                    return true
+                }
+                override fun onReceivedError(
+                    view: android.webkit.WebView,
+                    request: android.webkit.WebResourceRequest,
+                    error: android.webkit.WebResourceError
+                ) {
+                    if (request.isForMainFrame) {
+                        loading = false
+                        problem = "Caricamento non riuscito (errore WebView ${error.errorCode}). Controlla la connessione."
+                    }
+                }
+                override fun onReceivedHttpError(
+                    view: android.webkit.WebView,
+                    request: android.webkit.WebResourceRequest,
+                    errorResponse: android.webkit.WebResourceResponse
+                ) {
+                    if (request.isForMainFrame) {
+                        loading = false
+                        problem = "Il server ha restituito un errore HTTP ${errorResponse.statusCode}."
+                    }
+                }
+            }
         }
+    }
+    LaunchedEffect(player) {
+        kotlinx.coroutines.delay(15000L)
+        if (loading) slow = true
     }
     DisposableEffect(player, ctx) {
         var ownerContext: Context = ctx
@@ -2190,10 +2263,34 @@ private fun YouTubeWorkoutPlayer(id: String, modifier: Modifier) {
         lifecycle?.addObserver(observer)
         onDispose { lifecycle?.removeObserver(observer) }
     }
-    AndroidView(factory = { player }, modifier = modifier, onRelease = { view ->
-        view.onPause()
-        view.stopLoading()
-        (view.parent as? android.view.ViewGroup)?.removeView(view)
-        view.destroy()
-    })
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        AndroidView(factory = {
+            // Start loading only when AndroidView is being attached to its
+            // Compose host, and leave WebView's hardware rendering enabled.
+            player.apply {
+                if (!alternate) {
+                    loadUrl(directUrl, mapOf("Referer" to "$origin/"))
+                } else {
+                    // Alternative: privacy-enhanced iframe, the same embed
+                    // domain used by Gym Tracker, with the real app identity
+                    // as base URL rather than a file:// or anonymous origin.
+                    val html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body{width:100%;height:100%;margin:0;background:#000;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}</style></head><body><iframe title="Video YouTube" src="https://www.youtube-nocookie.com/embed/$id?playsinline=1&amp;rel=0" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe></body></html>"""
+                    loadDataWithBaseURL("$origin/", html, "text/html", "UTF-8", null)
+                }
+            }
+        }, modifier = modifier, onRelease = { view ->
+            view.onPause()
+            view.stopLoading()
+            view.webChromeClient = null
+            view.webViewClient = android.webkit.WebViewClient()
+            (view.parent as? android.view.ViewGroup)?.removeView(view)
+            view.destroy()
+        })
+        if (problem != null) {
+            Text(problem.orEmpty(), color = Red, fontSize = 12.sp)
+        } else if (loading) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Gold)
+            Text(if (slow) "Il caricamento è lento. Puoi riprovare o cambiare player." else "Caricamento video…", color = Muted, fontSize = 12.sp)
+        }
+    }
 }
