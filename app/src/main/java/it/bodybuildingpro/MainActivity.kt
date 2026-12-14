@@ -1,11 +1,37 @@
 package it.bodybuildingpro
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.view.WindowManager
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.os.Bundle
-import android.os.CountDownTimer
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -45,7 +71,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.1 — Premium black & gold.
+// BODYBUILDING PRO 1.2 — Premium black & gold.
 // The existing package, preferences name and routines/logs serialization are retained.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -83,26 +109,86 @@ private fun decodeLogs(raw: String): List<LogEntry> = raw.lineSequence()
     }.toList()
 
 class MainActivity : ComponentActivity() {
+    private var timerOpenRequest by mutableIntStateOf(0)
+    private val notificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // The countdown also works if notification permission is denied.
+        RestTimerService.start(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { BodybuildingPro() }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        if (intent.getBooleanExtra(RestTimerService.EXTRA_OPEN_TIMER, false)) {
+            timerOpenRequest++
+        }
+        setContent {
+            val running = RestTimerState.snapshot.running
+            DisposableEffect(running) {
+                if (running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
+            BodybuildingPro(timerOpenRequest, ::startWithNotificationPermission)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(RestTimerService.EXTRA_OPEN_TIMER, false)) {
+            timerOpenRequest++
+        }
+    }
+
+    private fun startWithNotificationPermission() {
+        val preferences = getSharedPreferences("bbpro", Context.MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !preferences.getBoolean("timer_notification_requested", false)) {
+            preferences.edit().putBoolean("timer_notification_requested", true).apply()
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            RestTimerService.start(this)
+        }
     }
 }
 
 @Composable
-fun BodybuildingPro() {
+fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("bbpro", Context.MODE_PRIVATE) }
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember { mutableIntStateOf(if (timerOpenRequest > 0) 4 else 0) }
+    LaunchedEffect(timerOpenRequest) { if (timerOpenRequest > 0) tab = 4 }
     var routineName by remember { mutableStateOf(prefs.getString("routine_name", "Scheda A - Upper Body") ?: "Scheda A - Upper Body") }
     var routines by remember { mutableStateOf(prefs.getString("routines", DEFAULT_ROUTINE) ?: DEFAULT_ROUTINE) }
     var logs by remember { mutableStateOf(prefs.getString("logs", "") ?: "") }
     var selectedMuscle by remember { mutableStateOf("Tutti") }
-    var restSeconds by remember { mutableIntStateOf(90) }
-    var remaining by remember { mutableIntStateOf(90) }
-    var timerRunning by remember { mutableStateOf(false) }
-    var timerPaused by remember { mutableStateOf(false) }
-    var timer by remember { mutableStateOf<CountDownTimer?>(null) }
+    var catalogRaw by remember {
+        val defaults = decodeExercises(DEFAULT_ROUTINE) + Exercise("Alzate laterali", "Spalle", "🏋️", 3, "12") + decodeExercises(routines)
+        val merged = defaults.distinctBy { it.name.trim().lowercase(Locale.ITALY) }
+        mutableStateOf(prefs.getString("exercise_catalog", encodeExercises(merged)) ?: encodeExercises(merged))
+    }
+    val catalog = remember(catalogRaw) { decodeExercises(catalogRaw) }
+    LaunchedEffect(catalogRaw) {
+        prefs.edit().putString("exercise_catalog", catalogRaw).apply()
+    }
+    val timerSnapshot = RestTimerState.snapshot
+    val restSeconds = timerSnapshot.durationSeconds
+    val remaining = timerSnapshot.remainingSeconds
+    val timerRunning = timerSnapshot.running
+    val timerPaused = timerSnapshot.paused
 
     val exercises = remember(routines) { decodeExercises(routines) }
     val history = remember(logs) { decodeLogs(logs) }
@@ -110,6 +196,19 @@ fun BodybuildingPro() {
     fun saveExercises(updated: List<Exercise>) {
         routines = encodeExercises(updated)
         prefs.edit().putString("routines", routines).apply()
+    }
+
+    fun addToRoutine(exercise: Exercise) {
+        if (catalog.none { it.name.equals(exercise.name, ignoreCase = true) }) {
+            catalogRaw = encodeExercises(catalog + exercise)
+            prefs.edit().putString("exercise_catalog", catalogRaw).apply()
+        }
+        if (exercises.any { it.name.equals(exercise.name, ignoreCase = true) }) {
+            Toast.makeText(ctx, "Esercizio già presente nella scheda", Toast.LENGTH_SHORT).show()
+            return
+        }
+        saveExercises(exercises + exercise)
+        Toast.makeText(ctx, "Esercizio aggiunto alla scheda", Toast.LENGTH_SHORT).show()
     }
 
     fun saveName(name: String) {
@@ -125,42 +224,11 @@ fun BodybuildingPro() {
         Toast.makeText(ctx, "Risultato salvato", Toast.LENGTH_SHORT).show()
     }
 
-    fun setDuration(seconds: Int) {
-        timer?.cancel()
-        timer = null
-        restSeconds = seconds
-        remaining = seconds
-        timerRunning = false
-        timerPaused = false
-    }
+    fun setDuration(seconds: Int) = RestTimerService.reset(ctx, seconds)
 
     fun toggleTimer() {
-        if (timerRunning) {
-            timer?.cancel()
-            timer = null
-            timerRunning = false
-            timerPaused = true
-        } else {
-            if (remaining <= 0) remaining = restSeconds
-            timerRunning = true
-            timerPaused = false
-            timer = object : CountDownTimer(remaining * 1000L, 1000L) {
-                override fun onTick(ms: Long) {
-                    remaining = ((ms + 999L) / 1000L).toInt()
-                }
-                override fun onFinish() {
-                    remaining = 0
-                    timerRunning = false
-                    timerPaused = false
-                    timer = null
-                    Toast.makeText(ctx, "Recupero terminato!", Toast.LENGTH_LONG).show()
-                }
-            }.start()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { timer?.cancel() }
+        if (timerRunning) RestTimerService.pause(ctx)
+        else onStartTimer()
     }
 
     MaterialTheme(
@@ -176,7 +244,7 @@ fun BodybuildingPro() {
             topBar = { BrandHeader() },
             bottomBar = { MainNavigation(tab, { tab = it }, timerRunning) }
         ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding)) {
+            Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                 when (tab) {
                     0 -> HomeScreen(routineName, exercises, history, timerRunning, remaining, { tab = it })
                     1 -> RoutineScreen(
@@ -188,11 +256,12 @@ fun BodybuildingPro() {
                         onExport = { exportPdf(ctx, routineName.ifBlank { "Scheda" }, exercises) }
                     )
                     2 -> ExerciseScreen(
-                        exercises = exercises,
+                        exercises = catalog,
+                        routine = exercises,
                         selectedMuscle = selectedMuscle,
                         onMuscleChange = { selectedMuscle = it },
                         onAdd = { exercise ->
-                            saveExercises(exercises + exercise)
+                            addToRoutine(exercise)
                             selectedMuscle = exercise.muscle
                         }
                     )
@@ -207,24 +276,25 @@ fun BodybuildingPro() {
 
 @Composable
 private fun BrandHeader() {
-    Column(Modifier.fillMaxWidth().background(Black).statusBarsPadding()) {
+    Column(Modifier.fillMaxWidth().background(Black).statusBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 13.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
-                Modifier.size(44.dp).clip(RoundedCornerShape(13.dp))
+                Modifier.size(36.dp).clip(RoundedCornerShape(10.dp))
                     .background(Brush.linearGradient(listOf(Gold, GoldDark))),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.FitnessCenter, null, tint = Black, modifier = Modifier.size(27.dp))
+                Icon(Icons.Default.FitnessCenter, null, tint = Black, modifier = Modifier.size(22.dp))
             }
             Spacer(Modifier.width(11.dp))
-            Column(Modifier.weight(1f)) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text("BODYBUILDING", color = White, fontSize = 13.sp,
-                    fontWeight = FontWeight.Black, letterSpacing = 1.35.sp, maxLines = 1)
+                    fontWeight = FontWeight.Black, letterSpacing = 1.sp, maxLines = 1)
+                Spacer(Modifier.width(5.dp))
                 Text("PRO", color = Gold, fontSize = 13.sp,
-                    fontWeight = FontWeight.Black, letterSpacing = 3.sp)
+                    fontWeight = FontWeight.Black, letterSpacing = 1.sp)
             }
         }
         Separator()
@@ -237,7 +307,7 @@ private fun MainNavigation(selected: Int, onSelect: (Int) -> Unit, timerRunning:
     val icons = listOf(Icons.Default.Home, Icons.Default.List, Icons.Default.FitnessCenter, Icons.Default.ShowChart, Icons.Default.Timer)
     Column {
         Separator()
-        NavigationBar(containerColor = Panel, contentColor = White, tonalElevation = 0.dp) {
+        NavigationBar(containerColor = Black, contentColor = White, tonalElevation = 0.dp, windowInsets = WindowInsets.navigationBars.union(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
             labels.forEachIndexed { index, label ->
                 NavigationBarItem(
                     selected = selected == index,
@@ -464,7 +534,7 @@ private fun RoutineScreen(
         }
         if (exercises.isEmpty()) item { EmptyCard(Icons.Default.FitnessCenter, "Nessun esercizio", "Aggiungi un esercizio dall’archivio.") }
         items(exercises.size) { index ->
-            ExerciseRow(exercises[index], index + 1) { deleteIndex = index }
+            ExerciseRow(exercises[index], index + 1, onDelete = { deleteIndex = index })
         }
     }
     val index = deleteIndex
@@ -472,7 +542,7 @@ private fun RoutineScreen(
         AlertDialog(
             onDismissRequest = { deleteIndex = null },
             title = { Text("Rimuovere l’esercizio?") },
-            text = { Text("${exercises[index].name} verrà rimosso dalla scheda e dall’archivio. I risultati già registrati restano nello storico.") },
+            text = { Text("${exercises[index].name} verrà rimosso dalla scheda. Resterà disponibile nell’archivio. I risultati già registrati restano nello storico.") },
             confirmButton = { TextButton(onClick = { onDelete(index); deleteIndex = null }) { Text("Rimuovi", color = Red) } },
             dismissButton = { TextButton(onClick = { deleteIndex = null }) { Text("Annulla") } }
         )
@@ -488,39 +558,112 @@ private fun Metric(label: String, value: String, modifier: Modifier) {
     }
 }
 
+// Tiles in the bundled 4 x 3 exercise illustration atlas. Unknown custom
+// exercises use a generic anatomical thumbnail, not an invented exercise pose.
+private var cachedAtlas: androidx.compose.ui.graphics.ImageBitmap? = null
+private var cachedRow: androidx.compose.ui.graphics.ImageBitmap? = null
+private val exerciseTiles = mapOf(
+    "panca piana" to 0, "croci manubri" to 1, "lat machine" to 2,
+    "rematore" to 3, "squat" to 4, "leg press" to 5,
+    "shoulder press" to 6, "curl bilanciere" to 7, "push down" to 8,
+    "crunch" to 9, "alzate laterali" to 10
+)
+
 @Composable
-private fun ExerciseRow(ex: Exercise, number: Int? = null, onDelete: (() -> Unit)? = null) {
-    ProCard(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)).background(PanelLight),
-                contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.FitnessCenter, null, tint = Gold, modifier = Modifier.size(25.dp))
-            }
-            Spacer(Modifier.width(11.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(ex.name, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                Text(ex.muscle, color = Muted, fontSize = 13.sp)
-            }
-            if (onDelete != null) {
-                IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, "Rimuovi ${ex.name}", tint = Muted) }
-            } else if (number != null) {
-                Text(number.toString(), color = Muted, fontSize = 12.sp)
+private fun ExerciseThumbnail(exercise: Exercise, modifier: Modifier = Modifier.size(60.dp)) {
+    val context = LocalContext.current
+    val index = exerciseTiles[exercise.name.trim().lowercase(Locale.ITALY)] ?: 11
+    val atlas = remember(context) {
+        val id = context.resources.getIdentifier("exercise_atlas", "drawable", context.packageName)
+        cachedAtlas ?: (if (id == 0) null else BitmapFactory.decodeResource(context.resources, id)?.asImageBitmap()).also {
+            cachedAtlas = it
+        }
+    }
+    val row = remember(context, index) {
+        if (index != 3) null else {
+            val id = context.resources.getIdentifier("exercise_row", "drawable", context.packageName)
+            cachedRow ?: (if (id == 0) null else BitmapFactory.decodeResource(context.resources, id)?.asImageBitmap()).also {
+                cachedRow = it
             }
         }
-        Separator()
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("${ex.sets} serie", color = Gold, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-            Text("${ex.reps} ripetizioni", color = White, fontSize = 13.sp)
-            if (number != null) {
-                Spacer(Modifier.weight(1f))
-                Text("#$number", color = Muted, fontSize = 12.sp)
+    }
+    Box(modifier.clip(RoundedCornerShape(11.dp)).background(PanelLight),
+        contentAlignment = Alignment.Center) {
+        if (row != null) {
+            Image(bitmap = row, contentDescription = null, modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit)
+        } else if (atlas != null) {
+            val tileWidth = atlas.width / 4
+            val tileHeight = atlas.height / 3
+            val painter = remember(atlas, index) {
+                BitmapPainter(atlas,
+                    srcOffset = IntOffset(index % 4 * tileWidth, index / 4 * tileHeight),
+                    srcSize = IntSize(tileWidth, tileHeight))
             }
+            Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit)
+        } else {
+            Icon(Icons.Default.FitnessCenter, null, tint = Gold, modifier = Modifier.size(26.dp))
         }
     }
 }
 
 @Composable
-private fun ExerciseScreen(exercises: List<Exercise>, selectedMuscle: String, onMuscleChange: (String) -> Unit, onAdd: (Exercise) -> Unit) {
+private fun ExerciseRow(
+    ex: Exercise,
+    number: Int? = null,
+    inRoutine: Boolean = false,
+    onAdd: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null
+) {
+    var showIllustration by remember(ex.name) { mutableStateOf(false) }
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(15.dp), color = Panel,
+        border = BorderStroke(1.dp, Line)) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.clickable { showIllustration = true }) { ExerciseThumbnail(ex) }
+            Spacer(Modifier.width(11.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(ex.name, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Text(ex.muscle, color = Muted, fontSize = 12.sp)
+                if (number != null) {
+                    Text("${ex.sets} serie  ·  ${ex.reps} rip.", color = Gold, fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold)
+                }
+            }
+            when {
+                onDelete != null -> IconButton(onClick = onDelete) {
+                    Icon(Icons.Default.Delete, "Rimuovi ${ex.name}", tint = Muted)
+                }
+                inRoutine -> Icon(Icons.Default.Check, "Già nella scheda", tint = Gold,
+                    modifier = Modifier.padding(12.dp).size(21.dp))
+                onAdd != null -> IconButton(onClick = onAdd) {
+                    Icon(Icons.Default.Add, "Aggiungi ${ex.name} alla scheda", tint = Gold)
+                }
+            }
+        }
+    }
+    if (showIllustration) {
+        AlertDialog(
+            onDismissRequest = { showIllustration = false },
+            title = { Text(ex.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ExerciseThumbnail(ex, Modifier.fillMaxWidth().aspectRatio(1f))
+                    Text(ex.muscle, color = Gold, fontWeight = FontWeight.Bold)
+                    Text(if (exerciseTiles.containsKey(ex.name.trim().lowercase(Locale.ITALY)))
+                        "Illustrazione indicativa del movimento."
+                        else "Illustrazione anatomica generica per esercizio personalizzato.",
+                        color = Muted, fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showIllustration = false }) { Text("Chiudi") } }
+        )
+    }
+}
+
+@Composable
+private fun ExerciseScreen(exercises: List<Exercise>, routine: List<Exercise>, selectedMuscle: String, onMuscleChange: (String) -> Unit, onAdd: (Exercise) -> Unit) {
     var search by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
     val filtered = exercises.filter {
@@ -561,7 +704,10 @@ private fun ExerciseScreen(exercises: List<Exercise>, selectedMuscle: String, on
             }
         }
         if (filtered.isEmpty()) item { EmptyCard(Icons.Default.Search, "Nessun risultato", "Prova un altro gruppo o modifica la ricerca.") }
-        items(filtered) { exercise -> ExerciseRow(exercise) }
+        items(filtered) { exercise ->
+            val inRoutine = routine.any { it.name.equals(exercise.name, ignoreCase = true) }
+            ExerciseRow(exercise, inRoutine = inRoutine, onAdd = { onAdd(exercise) })
+        }
     }
     if (showAdd) AddExerciseDialog(selectedMuscle, { showAdd = false }) {
         onAdd(it)
@@ -725,7 +871,7 @@ private fun TimerScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        item { PageHeading("Timer recupero", "Gestisci le pause tra una serie e l’altra.") }
+        item { PageHeading("Timer recupero", "Continua anche quando passi a un’altra app.") }
         item {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(22.dp)).padding(16.dp),
@@ -741,7 +887,7 @@ private fun TimerScreen(
                         }
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Default.Timer, null, tint = Gold, modifier = Modifier.size(25.dp))
-                            Text(formatTime(remaining), color = White, fontSize = 49.sp, fontWeight = FontWeight.Black, lineHeight = 54.sp)
+                            Text(formatTime(remaining), color = if (running && remaining <= 3) Red else White, fontSize = 49.sp, fontWeight = FontWeight.Black, lineHeight = 54.sp)
                             Text(state, color = if (running) Gold else Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
                         }
                     }
@@ -762,8 +908,9 @@ private fun TimerScreen(
         item {
             ProCard(Modifier.fillMaxWidth()) {
                 SectionHeading("Durata recupero")
+                Text("Tre segnali brevi negli ultimi 3 secondi e uno lungo alla fine. Lo schermo resta acceso mentre usi l’app.", color = Muted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    listOf(60, 90, 120, 180).forEach { seconds ->
+                    listOf(30, 60, 90, 120, 180).forEach { seconds ->
                         ProChip(formatTime(seconds), restSeconds == seconds) { selectDuration(seconds) }
                     }
                 }
@@ -788,4 +935,299 @@ fun exportPdf(ctx:Context,title:String,exercises:List<Exercise>) {
         if(uri!=null) { ctx.contentResolver.openOutputStream(uri)?.use { doc.writeTo(it) }; values.clear(); values.put(MediaStore.Downloads.IS_PENDING,0); ctx.contentResolver.update(uri,values,null,null); Toast.makeText(ctx,"PDF salvato in Download",Toast.LENGTH_LONG).show() }
     } catch(e:Exception) { Toast.makeText(ctx,"Errore esportazione PDF: ${e.message}",Toast.LENGTH_LONG).show() }
     finally { doc.close() }
+}
+
+// --- Foreground recovery timer ---
+internal data class RestSnapshot(
+    val durationSeconds: Int = 90,
+    val remainingSeconds: Int = 90,
+    val running: Boolean = false,
+    val paused: Boolean = false
+)
+
+// Shared in the app's default process. The Activity observes it; the Service
+// owns the clock. Activity recreation or switching tabs does not stop the clock.
+internal object RestTimerState {
+    var snapshot by mutableStateOf(RestSnapshot())
+        private set
+    var pausedMillis: Long = 0L
+        private set
+
+    fun start(milliseconds: Long) {
+        pausedMillis = 0L
+        snapshot = snapshot.copy(remainingSeconds = ceilSeconds(milliseconds), running = true, paused = false)
+    }
+
+    fun tick(milliseconds: Long) {
+        snapshot = snapshot.copy(remainingSeconds = ceilSeconds(milliseconds))
+    }
+
+    fun pause(milliseconds: Long) {
+        pausedMillis = milliseconds.coerceAtLeast(0L)
+        snapshot = snapshot.copy(remainingSeconds = ceilSeconds(milliseconds), running = false, paused = milliseconds > 0L)
+    }
+
+    fun finish() {
+        pausedMillis = 0L
+        snapshot = snapshot.copy(remainingSeconds = 0, running = false, paused = false)
+    }
+
+    fun reset(seconds: Int) {
+        pausedMillis = 0L
+        snapshot = RestSnapshot(seconds, seconds)
+    }
+
+    private fun ceilSeconds(ms: Long): Int = ((ms.coerceAtLeast(0L) + 999L) / 1000L).toInt()
+}
+
+class RestTimerService : Service() {
+    companion object {
+        const val EXTRA_OPEN_TIMER = "it.bodybuildingpro.OPEN_TIMER"
+        private const val ACTION_START = "it.bodybuildingpro.START_REST"
+        private const val ACTION_PAUSE = "it.bodybuildingpro.PAUSE_REST"
+        private const val ACTION_RESET = "it.bodybuildingpro.RESET_REST"
+        private const val EXTRA_DURATION = "duration_seconds"
+        private const val CHANNEL_ACTIVE = "bbpro_rest_active_v2"
+        private const val CHANNEL_FINISHED = "bbpro_rest_finished_v2"
+        private const val ACTIVE_ID = 4501
+        private const val FINISHED_ID = 4502
+
+        fun start(context: Context) {
+            if (RestTimerState.snapshot.running) return
+            val intent = Intent(context, RestTimerService::class.java).setAction(ACTION_START)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                else context.startService(intent)
+            } catch (e: Exception) {
+                Toast.makeText(context, "Impossibile avviare il timer: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        fun pause(context: Context) {
+            if (RestTimerState.snapshot.running) {
+                context.startService(Intent(context, RestTimerService::class.java).setAction(ACTION_PAUSE))
+            }
+        }
+
+        fun reset(context: Context, seconds: Int) {
+            val duration = seconds.coerceIn(1, 3600)
+            if (RestTimerState.snapshot.running) {
+                context.startService(Intent(context, RestTimerService::class.java)
+                    .setAction(ACTION_RESET).putExtra(EXTRA_DURATION, duration))
+            } else {
+                context.stopService(Intent(context, RestTimerService::class.java))
+                RestTimerState.reset(duration)
+                (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(FINISHED_ID)
+            }
+        }
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val manager by lazy { getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var tone: ToneGenerator? = null
+    private var endElapsed = 0L
+    private var lastBeep = -1
+    private var foreground = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannels()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                if (!RestTimerState.snapshot.running) startCountdown()
+            }
+            ACTION_PAUSE -> {
+                if (RestTimerState.snapshot.running) {
+                    val left = (endElapsed - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                    if (left == 0L) complete() else {
+                        RestTimerState.pause(left)
+                        stopCountdown()
+                    }
+                } else stopCountdown()
+            }
+            ACTION_RESET -> {
+                RestTimerState.reset(intent.getIntExtra(EXTRA_DURATION, RestTimerState.snapshot.durationSeconds))
+                stopCountdown()
+                manager.cancel(FINISHED_ID)
+            }
+            else -> stopCountdown()
+        }
+        // No silent restart after the user force-stops the app/process.
+        return START_NOT_STICKY
+    }
+
+    private fun startCountdown() {
+        handler.removeCallbacksAndMessages(null)
+        releaseResources()
+        manager.cancel(FINISHED_ID)
+        val old = RestTimerState.snapshot
+        val durationMs = if (old.paused && RestTimerState.pausedMillis > 0L)
+            RestTimerState.pausedMillis else old.durationSeconds * 1000L
+        endElapsed = SystemClock.elapsedRealtime() + durationMs
+        lastBeep = -1
+        try {
+            // The type is declared in AndroidManifest.xml (specialUse on API 34+).
+            startForeground(ACTIVE_ID, activeNotification(durationMs))
+            foreground = true
+        } catch (e: Exception) {
+            RestTimerState.pause(durationMs)
+            Toast.makeText(this, "Timer non avviato: ${e.message}", Toast.LENGTH_LONG).show()
+            stopCountdown()
+            return
+        }
+        RestTimerState.start(durationMs)
+        // Screen-off/background recovery needs CPU time, not a screen wake lock.
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bodybuildingpro:rest")
+                .apply { setReferenceCounted(false); acquire(durationMs + 2500L) }
+        }
+        // Alarm stream: uses the phone's alarm volume and respects system settings.
+        tone = runCatching { ToneGenerator(AudioManager.STREAM_ALARM, 70) }.getOrNull()
+        tick.run()
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!RestTimerState.snapshot.running) return
+            // elapsedRealtime is monotonic, so callback delays or clock changes
+            // cannot accumulate countdown drift.
+            val left = endElapsed - SystemClock.elapsedRealtime()
+            if (left <= 0L) {
+                complete()
+                return
+            }
+            RestTimerState.tick(left)
+            val seconds = RestTimerState.snapshot.remainingSeconds
+            if (seconds in 1..3 && seconds != lastBeep) {
+                lastBeep = seconds
+                beep(ToneGenerator.TONE_DTMF_2, 140)
+            }
+            // Wake exactly at the next displayed second, not one second after
+            // the last callback. A delayed callback does not replay old beeps.
+            val next = left - (seconds - 1L) * 1000L
+            handler.postDelayed(this, next.coerceAtLeast(1L))
+        }
+    }
+
+    private fun beep(type: Int, lengthMs: Int) {
+        runCatching { tone?.startTone(type, lengthMs) }
+    }
+
+    private fun complete() {
+        handler.removeCallbacksAndMessages(null)
+        RestTimerState.finish()
+        beep(ToneGenerator.TONE_DTMF_0, 850)
+        // Keep the foreground service and wake lock until the full final tone
+        // has played, even with the Activity closed.
+        handler.postDelayed({
+            // The notification itself is silent; the dedicated tone is the alert.
+            runCatching { manager.notify(FINISHED_ID, finishedNotification()) }
+            stopCountdown()
+        }, 1000L)
+    }
+
+    private fun removeForeground() {
+        if (foreground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foreground = false
+        }
+    }
+
+    private fun stopCountdown() {
+        handler.removeCallbacksAndMessages(null)
+        releaseResources()
+        removeForeground()
+        stopSelf()
+    }
+
+    private fun releaseResources() {
+        runCatching { tone?.stopTone() }
+        runCatching { tone?.release() }
+        tone = null
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        if (RestTimerState.snapshot.running) {
+            RestTimerState.pause((endElapsed - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+        }
+        releaseResources()
+        removeForeground()
+        super.onDestroy()
+    }
+
+    private fun createChannels() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(NotificationChannel(
+                CHANNEL_ACTIVE, "Timer recupero", NotificationManager.IMPORTANCE_LOW
+            ).apply { description = "Conto alla rovescia durante l’allenamento"; setSound(null, null); enableVibration(false) })
+            manager.createNotificationChannel(NotificationChannel(
+                CHANNEL_FINISHED, "Recupero terminato", NotificationManager.IMPORTANCE_DEFAULT
+            ).apply { description = "Avviso di fine recupero"; setSound(null, null); enableVibration(false) })
+        }
+    }
+
+    private fun builder(channel: String): Notification.Builder =
+        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channel)
+        else Notification.Builder(this)
+
+    private fun openTimer(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java)
+            .putExtra(EXTRA_OPEN_TIMER, true)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        return PendingIntent.getActivity(this, 40, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private fun pauseIntent(): PendingIntent = PendingIntent.getService(this, 41,
+        Intent(this, RestTimerService::class.java).setAction(ACTION_PAUSE),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+    private fun activeNotification(durationMs: Long): Notification {
+        val notification = builder(CHANNEL_ACTIVE)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("BODYBUILDING PRO · Recupero")
+            .setContentText("Tocca per aprire il timer")
+            .setContentIntent(openTimer())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_STOPWATCH)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setWhen(System.currentTimeMillis() + durationMs)
+            .setShowWhen(true)
+            .setUsesChronometer(true)
+            .setChronometerCountDown(true)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_pause, "Pausa", pauseIntent()).build())
+        if (Build.VERSION.SDK_INT >= 31) {
+            notification.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        if (Build.VERSION.SDK_INT >= 36) {
+            // Public platform extra (API 36), kept as its documented string so
+            // existing compileSdk 34/35 projects can compile unchanged.
+            notification.addExtras(Bundle().apply {
+                putBoolean("android.requestPromotedOngoing", true)
+            })
+        }
+        return notification.build()
+    }
+
+    private fun finishedNotification(): Notification = builder(CHANNEL_FINISHED)
+        .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+        .setContentTitle("Recupero terminato!")
+        .setContentText("Pronto per la prossima serie")
+        .setContentIntent(openTimer())
+        .setCategory(Notification.CATEGORY_STATUS)
+        .setAutoCancel(true)
+        .setShowWhen(true)
+        .setOnlyAlertOnce(true)
+        .build()
 }
