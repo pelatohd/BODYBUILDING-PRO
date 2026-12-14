@@ -1,9 +1,6 @@
 package it.bodybuildingpro
 
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -85,7 +82,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.4.1 — Premium black & gold; correzione player video.
+// BODYBUILDING PRO 1.4.2 — Premium black & gold; miniTV nativa con rendering GPU.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -133,6 +130,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // HTML5 video must be drawn in a hardware-accelerated Activity window.
+        window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
@@ -2115,75 +2114,265 @@ private fun DetailedExerciseCard(
         dismissButton = { TextButton(onClick = { removeSet = null }) { Text("Annulla") } })
 }
 
-// Only validated YouTube IDs are used inside the player. No arbitrary imported
-// HTML, local file/content access, or JavaScript bridge to the native app.
+// Native video overlay: the WebView lives directly in the Activity's hardware
+// accelerated window, not in a Compose Dialog or an AndroidView drawing layer.
 @Composable
 private fun WorkoutVideoDialog(title: String, video: String, close: () -> Unit) {
     val ctx = LocalContext.current
-    val id = remember(video) { youtubeId(video) }
-    val safe = remember(video) { safeHttps(video) }
-    var alternate by remember(video) { mutableStateOf(false) }
-    var attempt by remember(video) { mutableStateOf(0) }
-    val openExternal = {
-        if (safe != null) runCatching {
-            ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(safe)))
-        }.onFailure { Toast.makeText(ctx, "Nessuna app disponibile per aprire il video", Toast.LENGTH_SHORT).show() }
-        Unit
+    val latestClose by rememberUpdatedState(close)
+    var owner: Context = ctx
+    while (owner is android.content.ContextWrapper && owner !is ComponentActivity) {
+        val next = owner.baseContext
+        if (next === owner) break
+        owner = next
     }
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxWidth(.94f), color = Panel, shape = RoundedCornerShape(20.dp), border = BorderStroke(1.dp, Line)) {
-            Column(Modifier.padding(14.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    IconButton(onClick = close) { Icon(Icons.Default.Close, "Chiudi video", tint = Gold) }
-                }
-                if (id != null) {
-                    // Recreate the WebView when retrying or switching embed method.
-                    // No Compose clipping layer over the hardware-rendered video.
-                    key(id, alternate, attempt) {
-                        YouTubeWorkoutPlayer(
-                            id = id,
-                            alternate = alternate,
-                            modifier = Modifier.fillMaxWidth().height(if ("shorts/" in video) 330.dp else 220.dp)
-                        )
+    val activity = owner as? ComponentActivity
+    if (activity == null) {
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text(title) },
+            text = { Text("Il player non è disponibile in questa finestra.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    safeHttps(video)?.let { url ->
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { attempt++ }) {
-                            Icon(Icons.Default.Refresh, null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Riprova", color = Gold)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { alternate = !alternate }) {
-                            Text(if (alternate) "Player principale" else "Player alternativo", color = Gold)
-                        }
-                    }
-                    Text("Se il video resta nero, prova l’altro player. Se YouTube non autorizza la riproduzione integrata, apri il video originale.", color = Muted, fontSize = 12.sp)
-                } else Text("Il servizio di questo link non supporta il player integrato. Puoi aprirlo nel browser.", color = Muted)
-                OutlinedButton(enabled = safe != null, onClick = openExternal, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.ArrowForward, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (id != null) "Apri su YouTube" else "Apri link")
-                }
-            }
-        }
+                    close()
+                }) { Text("Apri video") }
+            },
+            dismissButton = { TextButton(onClick = close) { Text("Chiudi") } }
+        )
+        return
+    }
+    DisposableEffect(activity, title, video) {
+        val root = requireNotNull(activity.findViewById<android.widget.FrameLayout>(android.R.id.content))
+        val viewer = NativeWorkoutVideo(activity, root, title, video) { latestClose() }
+        viewer.show()
+        onDispose { viewer.dispose() }
     }
 }
 
-@Composable
-private fun YouTubeWorkoutPlayer(id: String, alternate: Boolean, modifier: Modifier) {
-    val ctx = LocalContext.current
-    var loading by remember(id, alternate) { mutableStateOf(true) }
-    var problem by remember(id, alternate) { mutableStateOf<String?>(null) }
-    var slow by remember(id, alternate) { mutableStateOf(false) }
-    val origin = "https://" + ctx.packageName.lowercase(Locale.US)
-    // The direct embed sends the app ID as Referer, as documented by YouTube
-    // for Android WebViews without a containing HTML page.
-    val directUrl = "https://www.youtube-nocookie.com/embed/$id?playsinline=1&rel=0"
-    val allowedHosts = setOf("www.youtube-nocookie.com", "youtube-nocookie.com", "www.youtube.com", "youtube.com")
-    val player = remember(ctx, id, alternate) {
-        android.webkit.WebView(ctx).apply {
+private class NativeWorkoutVideo(
+    private val activity: ComponentActivity,
+    private val root: android.widget.FrameLayout,
+    private val title: String,
+    private val video: String,
+    private val close: () -> Unit
+) {
+    private val id = youtubeId(video)
+    private val safe = safeHttps(video)
+    private val origin = "https://" + activity.packageName.lowercase(Locale.US)
+    private val gold = android.graphics.Color.parseColor("#E2B954")
+    private val white = android.graphics.Color.parseColor("#F7F6F3")
+    private val muted = android.graphics.Color.parseColor("#A9ADB2")
+    private val panelColor = android.graphics.Color.parseColor("#191C1F")
+    private val border = android.graphics.Color.parseColor("#34383B")
+    private val red = android.graphics.Color.parseColor("#FF9B92")
+    private val overlay = android.widget.FrameLayout(activity)
+    private val panel = android.widget.LinearLayout(activity)
+    private val status = android.widget.TextView(activity)
+    private var web: android.webkit.WebView? = null
+    private var expandButton: android.widget.Button? = null
+    private var expanded = false
+    private var disposed = false
+    private var error = false
+    private var fullScreenContainer: android.widget.FrameLayout? = null
+    private var fullScreenCallback: android.webkit.WebChromeClient.CustomViewCallback? = null
+    private val accessibilityStates = mutableListOf<Pair<android.view.View, Int>>()
+    private val allowedHosts = setOf("www.youtube-nocookie.com", "youtube-nocookie.com", "www.youtube.com", "youtube.com")
+    private val match = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+    private val wrap = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private fun dp(n: Int): Int = (n * activity.resources.displayMetrics.density + .5f).toInt()
+
+    private fun rounded(fill: Int, stroke: Int = border, radius: Int = 12): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radius).toFloat()
+            setStroke(dp(1), stroke)
+        }
+
+    private fun button(text: String, action: () -> Unit): android.widget.Button =
+        android.widget.Button(activity).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(gold)
+            setPadding(dp(7), 0, dp(7), 0)
+            minimumWidth = 0
+            minWidth = 0
+            minimumHeight = 0
+            minHeight = 0
+            background = rounded(panelColor)
+            backgroundTintList = null
+            stateListAnimator = null
+            setOnClickListener { action() }
+        }
+
+    private fun updateStatus(text: String, failed: Boolean = false) {
+        if (disposed) return
+        status.text = text
+        status.setTextColor(if (failed) red else muted)
+    }
+
+    private fun gpuLabel(): String =
+        if (web?.isHardwareAccelerated == true) "GPU attiva" else "GPU non attiva"
+
+    private fun addGap(parent: android.widget.LinearLayout, size: Int) {
+        parent.addView(android.view.View(activity), android.widget.LinearLayout.LayoutParams(match, dp(size)))
+    }
+
+    private val backCallback = object : androidx.activity.OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            if (fullScreenContainer != null) hideFullScreen()
+            else close()
+        }
+    }
+
+    private val lifecycleObserver = object : androidx.lifecycle.DefaultLifecycleObserver {
+        override fun onPause(owner: androidx.lifecycle.LifecycleOwner) {
+            pausePlayback()
+        }
+
+        override fun onResume(owner: androidx.lifecycle.LifecycleOwner) {
+            if (!disposed) web?.onResume()
+        }
+    }
+
+    // Native panel remains centered and usable in portrait or on a wider display.
+    private fun sizePanel() {
+        if (disposed) return
+        val insets = androidx.core.view.ViewCompat.getRootWindowInsets(root)
+            ?.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                androidx.core.view.WindowInsetsCompat.Type.displayCutout())
+        val left = insets?.left ?: 0
+        val top = insets?.top ?: 0
+        val right = insets?.right ?: 0
+        val bottom = insets?.bottom ?: 0
+        overlay.setPadding(left, top, right, bottom)
+        val availableWidth = (root.width - left - right - dp(24)).coerceAtLeast(dp(200))
+        val availableHeight = (root.height - top - bottom).coerceAtLeast(dp(240))
+        val width = minOf(availableWidth, dp(if (expanded) 880 else 640))
+        val panelParams = panel.layoutParams as? android.widget.FrameLayout.LayoutParams
+        if (panelParams != null && panelParams.width != width) {
+            panelParams.width = width
+            panel.layoutParams = panelParams
+        }
+        val videoWidth = (width - dp(24)).coerceAtLeast(dp(180))
+        val desired = when {
+            expanded -> availableHeight - dp(170)
+            "shorts/" in video -> minOf(dp(330), (videoWidth * 16f / 9f).toInt())
+            else -> maxOf(dp(200), (videoWidth * 9f / 16f).toInt())
+        }
+        val height = minOf(desired, availableHeight - dp(170)).coerceAtLeast(dp(100))
+        web?.let { view ->
+            val params = view.layoutParams
+            if (params.height != height) {
+                params.height = height
+                view.layoutParams = params
+            }
+        }
+    }
+
+    private val rootLayoutListener = android.view.View.OnLayoutChangeListener { _, l, t, r, b, ol, ot, oright, ob ->
+        if (l != ol || t != ot || r != oright || b != ob) sizePanel()
+    }
+
+    fun show() {
+        // Add native views above the Compose content, in the SAME Activity
+        // window. Avoid Compose clipping, graphics layers and secondary windows.
+        overlay.setBackgroundColor(android.graphics.Color.parseColor("#D9000000"))
+        overlay.isClickable = true
+        overlay.isFocusableInTouchMode = true
+        overlay.setOnClickListener { close() }
+        panel.orientation = android.widget.LinearLayout.VERTICAL
+        panel.setPadding(dp(12), dp(10), dp(12), dp(12))
+        panel.background = rounded(panelColor, border, 20)
+        panel.isClickable = true
+        panel.clipToOutline = false
+        panel.clipChildren = false
+        panel.clipToPadding = false
+        val header = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        val heading = android.widget.TextView(activity).apply {
+            text = title
+            setTextColor(white)
+            textSize = 16f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        header.addView(heading, android.widget.LinearLayout.LayoutParams(0, wrap, 1f))
+        val closeButton = button("×") { close() }.apply {
+            textSize = 25f
+            contentDescription = "Chiudi video"
+        }
+        header.addView(closeButton, android.widget.LinearLayout.LayoutParams(dp(44), dp(44)))
+        panel.addView(header, android.widget.LinearLayout.LayoutParams(match, wrap))
+        addGap(panel, 8)
+        if (id != null) {
+            val webView = buildPlayer(id)
+            web = webView
+            panel.addView(webView, android.widget.LinearLayout.LayoutParams(match, dp(220)))
+            status.text = "Caricamento video…"
+            status.textSize = 11f
+            status.setTextColor(muted)
+            status.maxLines = 3
+            addGap(panel, 6)
+            panel.addView(status, android.widget.LinearLayout.LayoutParams(match, wrap))
+            val actions = android.widget.LinearLayout(activity).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+            }
+            val retry = button("Riprova") { loadVideo() }
+            val expand = button("Espandi") {
+                expanded = !expanded
+                expandButton?.text = if (expanded) "Riduci" else "Espandi"
+                sizePanel()
+            }
+            expandButton = expand
+            actions.addView(retry, android.widget.LinearLayout.LayoutParams(0, dp(44), 1f))
+            actions.addView(android.view.View(activity), android.widget.LinearLayout.LayoutParams(dp(8), dp(1)))
+            actions.addView(expand, android.widget.LinearLayout.LayoutParams(0, dp(44), 1f))
+            addGap(panel, 6)
+            panel.addView(actions, android.widget.LinearLayout.LayoutParams(match, wrap))
+        } else {
+            status.text = "Questo link deve essere aperto nel browser."
+            status.textSize = 13f
+            status.setTextColor(muted)
+            panel.addView(status, android.widget.LinearLayout.LayoutParams(match, wrap))
+        }
+        addGap(panel, 8)
+        panel.addView(button(if (id != null) "Apri su YouTube" else "Apri link") { openOriginal() }.apply {
+            isEnabled = safe != null
+        }, android.widget.LinearLayout.LayoutParams(match, dp(44)))
+
+        overlay.addView(panel, android.widget.FrameLayout.LayoutParams(match, wrap, android.view.Gravity.CENTER))
+        // Keep the underlying sheet out of accessibility navigation while the
+        // modal overlay is present; restore it when the viewer closes.
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i)
+            accessibilityStates.add(child to child.importantForAccessibility)
+            child.importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        root.addView(overlay, android.widget.FrameLayout.LayoutParams(match, match))
+        if (Build.VERSION.SDK_INT >= 28) overlay.accessibilityPaneTitle = "Video dimostrativo"
+        overlay.requestFocus()
+        root.addOnLayoutChangeListener(rootLayoutListener)
+        activity.onBackPressedDispatcher.addCallback(activity, backCallback)
+        activity.lifecycle.addObserver(lifecycleObserver)
+        sizePanel()
+        // Request the first frame after the WebView is actually attached.
+        web?.post { if (!disposed) loadVideo() }
+    }
+
+    private fun buildPlayer(videoId: String): android.webkit.WebView =
+        android.webkit.WebView(activity).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
+            // LAYER_TYPE_NONE inherits the real hardware acceleration of the
+            // Activity. Never use LAYER_TYPE_SOFTWARE for HTML5 video.
+            setLayerType(android.view.View.LAYER_TYPE_NONE, null)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = true
@@ -2194,103 +2383,148 @@ private fun YouTubeWorkoutPlayer(id: String, alternate: Boolean, modifier: Modif
             settings.loadWithOverviewMode = true
             settings.setSupportMultipleWindows(false)
             webChromeClient = object : android.webkit.WebChromeClient() {
-                override fun onProgressChanged(view: android.webkit.WebView, newProgress: Int) {
-                    if (newProgress >= 100 && problem == null) loading = false
+                override fun onShowCustomView(view: android.view.View, callback: android.webkit.WebChromeClient.CustomViewCallback) {
+                    showFullScreen(view, callback)
+                }
+
+                override fun onHideCustomView() {
+                    hideFullScreen()
                 }
             }
             webViewClient = object : android.webkit.WebViewClient() {
                 override fun onPageFinished(view: android.webkit.WebView, url: String) {
-                    loading = false
+                    if (!error && !disposed) {
+                        updateStatus("Player caricato · ${gpuLabel()}")
+                    }
                 }
+
                 override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): Boolean {
                     val uri = request.url
                     if (!uri.scheme.equals("https", true)) return true
                     if (!request.isForMainFrame) return false
-                    // Allow the embedded player itself; links intentionally
-                    // selected by the user can open in their usual browser/app.
                     val host = uri.host?.lowercase(Locale.US)
                     if (host != null && host in allowedHosts && uri.pathSegments.firstOrNull() == "embed" &&
-                        uri.pathSegments.getOrNull(1) == id) return false
-                    if (alternate && uri.toString() == "$origin/") return false
+                        uri.pathSegments.getOrNull(1) == videoId) return false
                     if (request.hasGesture()) {
-                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                            .onFailure { Toast.makeText(ctx, "Impossibile aprire il link", Toast.LENGTH_SHORT).show() }
+                        pausePlayback()
+                        runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            .onFailure { Toast.makeText(activity, "Impossibile aprire il link", Toast.LENGTH_SHORT).show() }
                     } else {
-                        loading = false
-                        problem = "Il player richiede una pagina esterna. Puoi riprovare o aprire il video su YouTube."
+                        error = true
+                        updateStatus("Pagina esterna richiesta; puoi aprire il video su YouTube.", true)
                     }
                     return true
                 }
+
                 override fun onReceivedError(
                     view: android.webkit.WebView,
                     request: android.webkit.WebResourceRequest,
-                    error: android.webkit.WebResourceError
+                    failure: android.webkit.WebResourceError
                 ) {
                     if (request.isForMainFrame) {
-                        loading = false
-                        problem = "Caricamento non riuscito (errore WebView ${error.errorCode}). Controlla la connessione."
+                        error = true
+                        updateStatus("Errore WebView ${failure.errorCode} · ${gpuLabel()}", true)
                     }
                 }
+
                 override fun onReceivedHttpError(
                     view: android.webkit.WebView,
                     request: android.webkit.WebResourceRequest,
-                    errorResponse: android.webkit.WebResourceResponse
+                    response: android.webkit.WebResourceResponse
                 ) {
                     if (request.isForMainFrame) {
-                        loading = false
-                        problem = "Il server ha restituito un errore HTTP ${errorResponse.statusCode}."
+                        error = true
+                        updateStatus("Errore HTTP ${response.statusCode} · ${gpuLabel()}", true)
                     }
                 }
             }
         }
+
+    private fun loadVideo() {
+        if (disposed) return
+        val videoId = id ?: return
+        val view = web ?: return
+        error = false
+        updateStatus("Caricamento… · ${gpuLabel()}")
+        view.onResume()
+        view.stopLoading()
+        // Preserve the exact direct privacy-enhanced embed which already
+        // loaded the preview and the audio in version 1.4.1.
+        view.loadUrl("https://www.youtube-nocookie.com/embed/$videoId?playsinline=1&rel=0",
+            mapOf("Referer" to "$origin/"))
     }
-    LaunchedEffect(player) {
-        kotlinx.coroutines.delay(15000L)
-        if (loading) slow = true
-    }
-    DisposableEffect(player, ctx) {
-        var ownerContext: Context = ctx
-        while (ownerContext is android.content.ContextWrapper && ownerContext !is ComponentActivity) {
-            val next = (ownerContext as android.content.ContextWrapper).baseContext
-            if (next === ownerContext) break
-            ownerContext = next
-        }
-        val lifecycle = (ownerContext as? ComponentActivity)?.lifecycle
-        val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
-            override fun onPause(owner: androidx.lifecycle.LifecycleOwner) { player.onPause() }
-            override fun onResume(owner: androidx.lifecycle.LifecycleOwner) { player.onResume() }
-        }
-        lifecycle?.addObserver(observer)
-        onDispose { lifecycle?.removeObserver(observer) }
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        AndroidView(factory = {
-            // Start loading only when AndroidView is being attached to its
-            // Compose host, and leave WebView's hardware rendering enabled.
-            player.apply {
-                if (!alternate) {
-                    loadUrl(directUrl, mapOf("Referer" to "$origin/"))
-                } else {
-                    // Alternative: privacy-enhanced iframe, the same embed
-                    // domain used by Gym Tracker, with the real app identity
-                    // as base URL rather than a file:// or anonymous origin.
-                    val html = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body{width:100%;height:100%;margin:0;background:#000;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}</style></head><body><iframe title="Video YouTube" src="https://www.youtube-nocookie.com/embed/$id?playsinline=1&amp;rel=0" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe></body></html>"""
-                    loadDataWithBaseURL("$origin/", html, "text/html", "UTF-8", null)
-                }
-            }
-        }, modifier = modifier, onRelease = { view ->
+
+    private fun pausePlayback() {
+        if (disposed) return
+        web?.let { view ->
+            // Pause visible media if possible, then pause the WebView itself.
+            view.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause();});", null)
             view.onPause()
+        }
+    }
+
+    private fun openOriginal() {
+        val url = safe ?: return
+        pausePlayback()
+        runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+            .onFailure { Toast.makeText(activity, "Nessuna app disponibile per aprire il video", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun showFullScreen(view: android.view.View, callback: android.webkit.WebChromeClient.CustomViewCallback) {
+        if (disposed || fullScreenContainer != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        val container = android.widget.FrameLayout(activity).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true
+        }
+        fullScreenCallback = callback
+        fullScreenContainer = container
+        panel.visibility = android.view.View.GONE
+        (view.parent as? android.view.ViewGroup)?.removeView(view)
+        container.addView(view, android.widget.FrameLayout.LayoutParams(match, match))
+        val exit = button("Esci") { hideFullScreen() }
+        exit.contentDescription = "Esci da schermo intero"
+        container.addView(exit, android.widget.FrameLayout.LayoutParams(dp(68), dp(44),
+            android.view.Gravity.TOP or android.view.Gravity.END).apply {
+            topMargin = dp(8)
+            rightMargin = dp(8)
+        })
+        overlay.addView(container, android.widget.FrameLayout.LayoutParams(match, match))
+    }
+
+    private fun hideFullScreen() {
+        val container = fullScreenContainer ?: return
+        val callback = fullScreenCallback
+        fullScreenContainer = null
+        fullScreenCallback = null
+        overlay.removeView(container)
+        container.removeAllViews()
+        panel.visibility = android.view.View.VISIBLE
+        callback?.onCustomViewHidden()
+    }
+
+    fun dispose() {
+        if (disposed) return
+        pausePlayback()
+        disposed = true
+        backCallback.remove()
+        activity.lifecycle.removeObserver(lifecycleObserver)
+        root.removeOnLayoutChangeListener(rootLayoutListener)
+        hideFullScreen()
+        web?.let { view ->
             view.stopLoading()
             view.webChromeClient = null
             view.webViewClient = android.webkit.WebViewClient()
             (view.parent as? android.view.ViewGroup)?.removeView(view)
             view.destroy()
-        })
-        if (problem != null) {
-            Text(problem.orEmpty(), color = Red, fontSize = 12.sp)
-        } else if (loading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Gold)
-            Text(if (slow) "Il caricamento è lento. Puoi riprovare o cambiare player." else "Caricamento video…", color = Muted, fontSize = 12.sp)
         }
+        web = null
+        root.removeView(overlay)
+        accessibilityStates.forEach { (child, previous) ->
+            child.importantForAccessibility = previous
+        }
+        accessibilityStates.clear()
     }
 }
