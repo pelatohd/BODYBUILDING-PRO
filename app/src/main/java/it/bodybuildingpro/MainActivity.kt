@@ -82,7 +82,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 1.5 — Calendario, volume, cronometro allenamento, recupero automatico.
+// BODYBUILDING PRO 2.0 — Allenamento e alimentazione offline.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -307,6 +307,7 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
                     }
                     4 -> TimerScreen(restSeconds, remaining, timerRunning, timerPaused,
                         { setDuration(it) }, { toggleTimer() }, { setDuration(restSeconds) })
+                    5 -> NutritionScreen(store) { tab = 0 }
                 }
             }
         }
@@ -327,7 +328,12 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
                         Text("${loaded.plans.size} schede · $count esercizi")
                         Text("$sets serie ($done completate) · $vids video")
                         Text("${loaded.history.size} risultati storici")
-                        Text("Verranno conservati carichi, ripetizioni e stato delle serie. I dati della sezione dieta non vengono importati.", color = Muted, fontSize = 13.sp)
+                        Text("Verranno conservati carichi, ripetizioni e stato delle serie.", color = Muted, fontSize = 13.sp)
+                        if (loaded.nutrition.foods.isNotEmpty() || loaded.nutrition.diary.isNotEmpty() || loaded.nutrition.plans.isNotEmpty()) {
+                            Text("${loaded.nutrition.foods.size} alimenti · ${loaded.nutrition.diary.size} porzioni nel diario · ${loaded.nutrition.plans.size} piani alimentari", color = Gold, fontSize = 12.sp)
+                            if (loaded.backup == null) Text("Il piano Gym Tracker viene importato come testo di riferimento, senza attribuire quantità o valori nutrizionali non disponibili.", color = Muted, fontSize = 12.sp)
+                        }
+                        if (loaded.nutritionImportWarning) Text("I dati alimentari della vecchia app non sono leggibili; le schede possono comunque essere importate.", color = Muted, fontSize = 12.sp)
                         if (loaded.backup != null) {
                             Text("${loaded.backup.completedWorkouts.size} sessioni cronometrate nel backup", color = Gold, fontSize = 13.sp)
                             Text("Ripristina backup sostituisce i dati attuali. Aggiungi schede li mantiene, crea copie e unisce le sessioni salvate.", color = Muted, fontSize = 13.sp)
@@ -347,7 +353,7 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
         }
         val backup = restoreRequested
         if (backup != null) AlertDialog(onDismissRequest = { restoreRequested = null }, title = { Text("Sostituire i dati attuali?") },
-            text = { Text("Il backup sostituirà tutte le schede, l’archivio personalizzato, lo stato delle serie, lo storico, le sessioni e le impostazioni attualmente salvati. Il cronometro eventualmente incluso sarà ripristinato in pausa. Se vuoi conservarli, annulla ed esporta prima un backup.") },
+            text = { Text("Il backup sostituirà schede, archivi, serie, storico, sessioni, diario alimentare, piani e impostazioni attualmente salvati. Il cronometro eventualmente incluso sarà ripristinato in pausa. Se vuoi conservarli, annulla ed esporta prima un backup.") },
             confirmButton = { TextButton(onClick = {
                 restoreRequested = null
                 try {
@@ -392,8 +398,8 @@ private fun BrandHeader() {
 
 @Composable
 private fun MainNavigation(selected: Int, onSelect: (Int) -> Unit, timerRunning: Boolean) {
-    val labels = listOf("Home", "Scheda", "Esercizi", "Progressi", "Timer")
-    val icons = listOf(Icons.Default.Home, Icons.Default.List, Icons.Default.FitnessCenter, Icons.Default.ShowChart, Icons.Default.Timer)
+    val labels = listOf("Home", "Scheda", "Esercizi", "Progressi", "Timer", "Cibo")
+    val icons = listOf(Icons.Default.Home, Icons.Default.List, Icons.Default.FitnessCenter, Icons.Default.ShowChart, Icons.Default.Timer, Icons.Default.RestaurantMenu)
     Column {
         Separator()
         NavigationBar(containerColor = Black, contentColor = White, tonalElevation = 0.dp, windowInsets = WindowInsets.navigationBars.union(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
@@ -556,6 +562,20 @@ private fun HomeScreen(
                             fontSize = if (timerRunning) 23.sp else 13.sp, fontWeight = if (timerRunning) FontWeight.Black else FontWeight.Normal)
                     }
                     Icon(Icons.Default.ChevronRight, "Apri timer", tint = if (timerRunning) Gold else Muted)
+                }
+            }
+        }
+        item {
+            Surface(onClick = { navigate(5) }, modifier = Modifier.fillMaxWidth(), shape = Shape, color = Panel,
+                border = BorderStroke(1.dp, Gold.copy(alpha = .45f))) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Icons.Default.RestaurantMenu)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Alimentazione", color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("Diario, alimenti e piani", color = Muted, fontSize = 12.sp)
+                    }
+                    Icon(Icons.Default.ChevronRight, null, tint = Gold)
                 }
             }
         }
@@ -1598,9 +1618,144 @@ private data class WorkoutData(
     val history: List<LogEntry>,
     val completedWorkouts: List<CompletedWorkout> = emptyList(),
     val workoutClock: WorkoutClock? = null,
-    val autoRest: Boolean = false
+    val autoRest: Boolean = false,
+    val nutrition: NutritionData = NutritionData()
 )
-private data class ImportPreview(val plans: List<WorkoutPlan>, val history: List<LogEntry>, val extraCatalog: List<WorkoutExercise>, val backup: WorkoutData? = null)
+private data class ImportPreview(val plans: List<WorkoutPlan>, val history: List<LogEntry>, val extraCatalog: List<WorkoutExercise>,
+    val backup: WorkoutData? = null, val nutrition: NutritionData = NutritionData(),
+    val nutritionImportWarning: Boolean = false)
+
+// --- Version 2.0: offline nutrition data ---
+// Values are entered from labels or other known sources, not guessed by the app.
+// Diary and template portions contain a food snapshot to preserve old totals.
+private val mealNames = listOf("Colazione", "Spuntino mattina", "Pranzo", "Spuntino pomeriggio", "Cena", "Altro")
+private data class NutritionValues(val kcal: Double = 0.0, val protein: Double = 0.0,
+    val carbs: Double = 0.0, val fat: Double = 0.0) {
+    operator fun plus(other: NutritionValues) = NutritionValues(kcal + other.kcal, protein + other.protein,
+        carbs + other.carbs, fat + other.fat)
+    fun scaled(amount: Double) = NutritionValues(kcal * amount / 100.0, protein * amount / 100.0,
+        carbs * amount / 100.0, fat * amount / 100.0)
+}
+private data class NutritionFood(
+    val id: String = newId(),
+    val name: String,
+    val unit: String = "g",
+    val per100: NutritionValues
+)
+private data class NutritionPortion(
+    val id: String = newId(),
+    val meal: String,
+    val food: NutritionFood,
+    val amount: Double
+) {
+    fun values() = food.per100.scaled(amount)
+}
+private data class NutritionDiaryEntry(val day: String, val portion: NutritionPortion)
+private data class NutritionPlan(
+    val id: String = newId(),
+    val name: String,
+    val notes: String = "",
+    val portions: List<NutritionPortion> = emptyList()
+)
+private data class NutritionData(
+    val foods: List<NutritionFood> = emptyList(),
+    val diary: List<NutritionDiaryEntry> = emptyList(),
+    val plans: List<NutritionPlan> = emptyList()
+)
+
+private fun List<NutritionPortion>.nutritionTotal(): NutritionValues =
+    fold(NutritionValues()) { total, portion -> total + portion.values() }
+
+private fun NutritionValues.json() = JSONObject().put("kcal", kcal).put("protein", protein)
+    .put("carbs", carbs).put("fat", fat)
+private fun NutritionFood.json() = JSONObject().put("id", id).put("name", name)
+    .put("unit", unit).put("per100", per100.json())
+private fun NutritionPortion.json() = JSONObject().put("id", id).put("meal", meal)
+    .put("food", food.json()).put("amount", amount)
+private fun NutritionDiaryEntry.json() = JSONObject().put("day", day).put("portion", portion.json())
+private fun NutritionPlan.json() = JSONObject().put("id", id).put("name", name).put("notes", notes)
+    .put("portions", WorkbookJsonArray(portions.map { it.json() }))
+private fun NutritionData.json() = JSONObject()
+    .put("foods", WorkbookJsonArray(foods.map { it.json() }))
+    .put("diary", WorkbookJsonArray(diary.map { it.json() }))
+    .put("plans", WorkbookJsonArray(plans.map { it.json() }))
+
+private fun nutritionNumber(raw: String, maximum: Double = 10000.0): Double? =
+    raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..maximum }
+
+private fun readNutritionNumber(o: JSONObject, key: String, minimum: Double = 0.0, maximum: Double = 10000.0): Double {
+    val value = o.optDouble(key, Double.NaN)
+    require(value.isFinite() && value in minimum..maximum) { "Valore nutrizionale non valido" }
+    return value
+}
+private fun readNutritionFood(o: JSONObject): NutritionFood {
+    val id = o.limited("id", 120)
+    val name = o.limited("name", 180).trim()
+    val unit = o.limited("unit", 2, "g")
+    require(id.isNotBlank() && name.isNotBlank() && unit in listOf("g", "ml")) { "Alimento non valido" }
+    val values = o.getJSONObject("per100")
+    return NutritionFood(id, name, unit, NutritionValues(readNutritionNumber(values, "kcal"),
+        readNutritionNumber(values, "protein"), readNutritionNumber(values, "carbs"), readNutritionNumber(values, "fat")))
+}
+private fun readNutritionPortion(o: JSONObject): NutritionPortion {
+    val id = o.limited("id", 120)
+    val meal = o.limited("meal", 80)
+    require(id.isNotBlank() && meal in mealNames) { "Porzione non valida" }
+    return NutritionPortion(id, meal, readNutritionFood(o.getJSONObject("food")),
+        readNutritionNumber(o, "amount", 0.001, 10000.0))
+}
+private fun readNutrition(root: JSONObject): NutritionData {
+    val o = root.optJSONObject("nutrition") ?: return NutritionData()
+    val foods = (o.optJSONArray("foods") ?: JSONArray()).objects(3000).map(::readNutritionFood)
+        .distinctBy { it.id }
+    val diary = (o.optJSONArray("diary") ?: JSONArray()).objects(15000).map {
+        val day = it.limited("day", 10)
+        require(runCatching { java.time.LocalDate.parse(day) }.isSuccess) { "Data diario non valida" }
+        NutritionDiaryEntry(day, readNutritionPortion(it.getJSONObject("portion")))
+    }.distinctBy { it.portion.id }
+    val plans = (o.optJSONArray("plans") ?: JSONArray()).objects(250).map {
+        val id = it.limited("id", 120)
+        val name = it.limited("name", 180).trim()
+        require(id.isNotBlank() && name.isNotBlank()) { "Piano alimentare non valido" }
+        NutritionPlan(id, name, it.limited("notes", 20000),
+            (it.optJSONArray("portions") ?: JSONArray()).objects(200).map(::readNutritionPortion).distinctBy { row -> row.id })
+    }.distinctBy { it.id }
+    return NutritionData(foods, diary, plans)
+}
+
+// Older Gym Tracker diet exports have free-text ON/OFF meal descriptions,
+// not structured food/portion data. Retain as editable references, never
+// invent ingredient weights or add the text to consumed daily nutrition.
+private fun importLegacyNutrition(root: JSONObject): NutritionData {
+    val meals = root.optJSONObject("diet")?.optJSONArray("meals") ?: return NutritionData()
+    val rows = meals.objects(100)
+    val plans = listOf("ON", "OFF").mapNotNull { mode ->
+        val note = buildString {
+            rows.forEach { meal ->
+                appendLine(meal.limited("title", 180, "Pasto"))
+                meal.limited("macros$mode", 2000).takeIf { it.isNotBlank() }?.let { appendLine(it) }
+                (meal.optJSONArray("items") ?: JSONArray()).objects(200).forEach { item ->
+                    item.limited("text$mode", 1000).takeIf { it.isNotBlank() }?.let { appendLine("• $it") }
+                }
+                appendLine()
+            }
+        }.trim().take(20000)
+        if (note.isBlank()) null else NutritionPlan(name = "Gym Tracker · $mode", notes = note)
+    }
+    return NutritionData(plans = plans)
+}
+
+private fun mergeNutrition(current: NutritionData, incoming: NutritionData): NutritionData {
+    val foods = (current.foods + incoming.foods).distinctBy { it.id }
+    val diary = (current.diary + incoming.diary).distinctBy { it.portion.id }
+    val plans = (current.plans + incoming.plans.filterNot { incomingPlan ->
+        current.plans.any { saved -> saved.id == incomingPlan.id ||
+            (saved.portions.isEmpty() && incomingPlan.portions.isEmpty() &&
+                saved.name == incomingPlan.name && saved.notes == incomingPlan.notes) }
+    }).distinctBy { it.id }
+    require(foods.size <= 3000 && diary.size <= 15000 && plans.size <= 250) { "Archivio alimentare troppo grande" }
+    return NutritionData(foods, diary, plans)
+}
 
 private fun fromBasic(ex: Exercise): WorkoutExercise {
     val focus = inferMuscle(ex.name, ex.muscle)
@@ -1635,6 +1790,7 @@ private fun WorkoutData.json() = JSONObject().put("version", 13).put("active", a
     .put("completedWorkouts", WorkbookJsonArray(completedWorkouts.map { it.json() }))
     .put("workoutClock", workoutClock?.json() ?: JSONObject.NULL)
     .put("autoRest", autoRest)
+    .put("nutrition", nutrition.json())
 
 private fun JSONArray.objects(max: Int): List<JSONObject> {
     require(length() <= max) { "File troppo grande o con troppi elementi" }
@@ -1755,8 +1911,8 @@ private fun parseWorkoutImport(raw: String): ImportPreview {
         val archived = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
         val history = decodeHistoryEntries(root.getJSONArray("historyEntries"))
         val restored = WorkoutData(restoredPlans, root.stringValue("active", restoredPlans.first().id), archived, history,
-            decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = true), root.optBoolean("autoRest", false))
-        return ImportPreview(restoredPlans, history, archived, restored)
+            decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = true), root.optBoolean("autoRest", false), readNutrition(root))
+        return ImportPreview(restoredPlans, history, archived, restored, restored.nutrition)
     }
     val plans = root.getJSONArray("workouts").objects(100).map { decodeWorkoutPlan(it, false) }
     require(plans.isNotEmpty()) { "Il JSON non contiene schede" }
@@ -1784,7 +1940,9 @@ private fun parseWorkoutImport(raw: String): ImportPreview {
         }
     }
     val extra = root.optJSONArray("catalog")?.objects(4000)?.map { decodeWorkoutExercise(it, false).template() } ?: emptyList()
-    return ImportPreview(plans, importedHistory, extra)
+    val legacyNutrition = runCatching { importLegacyNutrition(root) }
+    return ImportPreview(plans, importedHistory, extra, nutrition = legacyNutrition.getOrDefault(NutritionData()),
+        nutritionImportWarning = legacyNutrition.isFailure)
 }
 
 private fun readWorkoutFile(ctx: Context, uri: android.net.Uri): ImportPreview {
@@ -1824,7 +1982,7 @@ private class WorkoutStore(context: Context) {
                 val catalog = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
                 return WorkoutData(plans, root.stringValue("active", plans.first().id), catalog,
                     decodeHistoryEntries(root.getJSONArray("historyEntries")),
-                    decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = false), root.optBoolean("autoRest", false))
+                    decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = false), root.optBoolean("autoRest", false), readNutrition(root))
             } catch (_: Exception) {
                 // Keep a copy of a damaged state rather than silently deleting it.
                 prefs.edit().putString("workout_data_v13_recovery", saved).apply()
@@ -1972,7 +2130,13 @@ private class WorkoutStore(context: Context) {
         require(completed.size <= 20000) { "Troppe sessioni salvate" }
         // Adding a backup keeps the current running/paused session and settings.
         save(data.copy(plans = data.plans + added, active = added.first().id,
-            catalog = (templates + data.catalog).uniqueNames(), history = history, completedWorkouts = completed))
+            catalog = (templates + data.catalog).uniqueNames(), history = history, completedWorkouts = completed,
+            nutrition = mergeNutrition(data.nutrition, preview.nutrition)))
+    }
+    fun editNutrition(next: NutritionData) {
+        require(next.foods.size <= 3000 && next.diary.size <= 15000 && next.plans.size <= 250 &&
+            next.plans.all { it.portions.size <= 200 }) { "Archivio alimentare troppo grande" }
+        save(data.copy(nutrition = next))
     }
     fun exportText(): String {
         val clock = data.workoutClock?.pausedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount)
@@ -2191,7 +2355,7 @@ private fun WorkoutPlansScreen(
                     Switch(checked = state.autoRest, onCheckedChange = store::setAutoRest)
                 }
                 Separator()
-                Text("Conserva il backup in una cartella o un servizio esterno al telefono. Include anche sessioni, durata e impostazione del recupero automatico.")
+                Text("Conserva il backup in una cartella o un servizio esterno al telefono. Include anche sessioni, impostazioni, archivio alimenti, diario e piani alimentari.")
                 GoldButton("Esporta backup JSON", Icons.Default.Check, { settings = false; onBackup() }, Modifier.fillMaxWidth())
                 OutlinedButton(onClick = { settings = false; onImport() }, modifier = Modifier.fillMaxWidth()) { Text("Importa / ripristina JSON") }
                 Separator()
@@ -2206,7 +2370,7 @@ private fun WorkoutPlansScreen(
         AlertDialog(onDismissRequest = { erase = false }, title = { Text("Ripristinare l’app?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Cancella definitivamente tutte le schede, gli esercizi personalizzati, i carichi, le serie, lo storico, le sessioni e il cronometro salvati nell’app. Il recupero automatico torna disattivato. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
+                    Text("Cancella definitivamente tutte le schede, gli esercizi personalizzati, i carichi, le serie, lo storico, le sessioni, il diario alimentare, gli alimenti e i piani salvati nell’app. Il recupero automatico torna disattivato. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = accept, onCheckedChange = { accept = it })
                         Text("Ho un backup o accetto di perdere i dati.", modifier = Modifier.weight(1f))
@@ -2652,6 +2816,550 @@ private fun TrainingAnalyticsScreen(
         }
         item { Spacer(Modifier.height(8.dp)) }
     }
+}
+
+// --- Nutrition UI (version 2.0) ---
+private fun nutritionLabel(value: Double): String = java.text.NumberFormat.getNumberInstance(Locale.ITALY).apply {
+    maximumFractionDigits = 2
+    minimumFractionDigits = 0
+}.format(value)
+private fun editableNumber(value: Double): String = java.math.BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
+private val proteinColor = Color(0xFF8DBBFF)
+private val carbsColor = Color(0xFFE2B954)
+private val fatColor = Color(0xFF83D9AE)
+
+@Composable
+private fun NutritionTotalCard(values: NutritionValues, count: Int, heading: String) {
+    ProCard(Modifier.fillMaxWidth()) {
+        Text(heading, color = Muted, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(if (count > 0) nutritionLabel(values.kcal) else "—", color = Gold, fontSize = 34.sp, fontWeight = FontWeight.Black)
+            Text("kcal", color = Muted, fontSize = 15.sp, modifier = Modifier.padding(bottom = 5.dp))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            NutritionMacro("Proteine", values.protein, count, proteinColor, Modifier.weight(1f))
+            NutritionMacro("Carboidrati", values.carbs, count, carbsColor, Modifier.weight(1f))
+            NutritionMacro("Grassi", values.fat, count, fatColor, Modifier.weight(1f))
+        }
+        if (count == 0) Text("Nessuna porzione registrata.", color = Muted, fontSize = 12.sp)
+        else Text("$count porzioni · valori calcolati dai dati inseriti", color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun NutritionMacro(label: String, value: Double, count: Int, tint: Color, modifier: Modifier) {
+    Column(modifier.clip(RoundedCornerShape(12.dp)).background(PanelLight).padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(if (count > 0) "${nutritionLabel(value)} g" else "—", color = tint, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+            maxLines = 2)
+        Text(label, color = Muted, fontSize = 10.sp)
+    }
+}
+
+@Composable
+private fun NutritionFoodEditor(food: NutritionFood?, dismiss: () -> Unit, save: (NutritionFood) -> Unit) {
+    var name by remember(food?.id) { mutableStateOf(food?.name.orEmpty()) }
+    var unit by remember(food?.id) { mutableStateOf(food?.unit ?: "g") }
+    var kcal by remember(food?.id) { mutableStateOf(food?.per100?.kcal?.let(::editableNumber).orEmpty()) }
+    var protein by remember(food?.id) { mutableStateOf(food?.per100?.protein?.let(::editableNumber).orEmpty()) }
+    var carbs by remember(food?.id) { mutableStateOf(food?.per100?.carbs?.let(::editableNumber).orEmpty()) }
+    var fat by remember(food?.id) { mutableStateOf(food?.per100?.fat?.let(::editableNumber).orEmpty()) }
+    val k = nutritionNumber(kcal)
+    val p = nutritionNumber(protein)
+    val c = nutritionNumber(carbs)
+    val f = nutritionNumber(fat)
+    val valid = name.isNotBlank() && k != null && p != null && c != null && f != null
+    AlertDialog(onDismissRequest = dismiss, title = { Text(if (food == null) "Nuovo alimento" else "Modifica alimento") },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it.take(180) }, label = { Text("Nome alimento") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = unit == "g", onClick = { unit = "g" }, label = { Text("100 g") })
+                    FilterChip(selected = unit == "ml", onClick = { unit = "ml" }, label = { Text("100 ml") })
+                }
+                Text("Inserisci i valori riportati sull’etichetta per 100 $unit. Se un valore è zero, scrivi 0.", fontSize = 12.sp, color = Muted)
+                NutritionNumberField(kcal, { kcal = it }, "Energia (kcal)")
+                NutritionNumberField(protein, { protein = it }, "Proteine (g)")
+                NutritionNumberField(carbs, { carbs = it }, "Carboidrati (g)")
+                NutritionNumberField(fat, { fat = it }, "Grassi (g)")
+                if (food != null) Text("Lo storico e i modelli già salvati conservano i valori originali.", color = Muted, fontSize = 11.sp)
+            }
+        },
+        confirmButton = { TextButton(enabled = valid, onClick = {
+            if (k != null && p != null && c != null && f != null) {
+                save(NutritionFood(food?.id ?: newId(), name.trim(), unit, NutritionValues(k, p, c, f)))
+            }
+        }) { Text("Salva") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Annulla") } })
+}
+
+@Composable
+private fun NutritionNumberField(value: String, change: (String) -> Unit, label: String) {
+    OutlinedTextField(value, { change(it.take(18)) }, label = { Text(label) }, modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+}
+
+private data class NutritionDestination(val day: String, val meal: String, val planId: String? = null)
+private data class NutritionPortionAction(val destination: NutritionDestination, val portion: NutritionPortion)
+
+@Composable
+private fun NutritionFoodPicker(
+    foods: List<NutritionFood>,
+    meal: String,
+    dismiss: () -> Unit,
+    onNewFood: () -> Unit,
+    save: (NutritionFood, Double) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    var selectedId by remember { mutableStateOf<String?>(null) }
+    var amount by remember { mutableStateOf("") }
+    val selection = foods.firstOrNull { it.id == selectedId }
+    val matching = remember(foods, search) {
+        foods.filter { normalizedName(it.name).contains(normalizedName(search)) }.sortedBy { normalizedName(it.name) }
+    }
+    val quantity = nutritionNumber(amount)?.takeIf { it >= 0.001 }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("Aggiungi · $meal") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (selection == null) {
+                    OutlinedTextField(search, { search = it.take(180) }, label = { Text("Cerca alimento") },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    if (matching.isEmpty()) {
+                        Text("Nessun alimento trovato. Aggiungine uno con i valori dell’etichetta.", color = Muted, fontSize = 12.sp)
+                    } else {
+                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            items(matching.take(200), key = { it.id }) { food ->
+                                Surface(onClick = { selectedId = food.id; amount = "" }, modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp), color = PanelLight) {
+                                    Column(Modifier.padding(10.dp)) {
+                                        Text(food.name, color = White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text("${nutritionLabel(food.per100.kcal)} kcal / 100 ${food.unit}", color = Muted, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                        if (matching.size > 200) Text("Restringi la ricerca per visualizzare altri risultati.", color = Muted, fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = onNewFood, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(5.dp))
+                        Text("Crea alimento")
+                    }
+                } else {
+                    Text(selection.name, color = Gold, fontWeight = FontWeight.Bold)
+                    NutritionNumberField(amount, { amount = it }, "Quantità (${selection.unit})")
+                    if (quantity != null) {
+                        val values = selection.per100.scaled(quantity)
+                        Text("${nutritionLabel(values.kcal)} kcal · P ${nutritionLabel(values.protein)} g · C ${nutritionLabel(values.carbs)} g · G ${nutritionLabel(values.fat)} g",
+                            color = Muted, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { selectedId = null; amount = "" }) { Text("Cambia alimento") }
+                }
+            }
+        },
+        confirmButton = { TextButton(enabled = selection != null && quantity != null, onClick = {
+            if (selection != null && quantity != null) save(selection, quantity)
+        }) { Text("Aggiungi") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Annulla") } })
+}
+
+@Composable
+private fun NutritionPortionEditor(action: NutritionPortionAction, dismiss: () -> Unit, save: (Double) -> Unit) {
+    val portion = action.portion
+    var amount by remember(portion.id) { mutableStateOf(editableNumber(portion.amount)) }
+    val quantity = nutritionNumber(amount)?.takeIf { it >= 0.001 }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(portion.food.name) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                NutritionNumberField(amount, { amount = it }, "Quantità (${portion.food.unit})")
+                if (quantity != null) Text("${nutritionLabel(portion.food.per100.scaled(quantity).kcal)} kcal", color = Gold)
+            }
+        }, confirmButton = { TextButton(enabled = quantity != null, onClick = { quantity?.let(save) }) { Text("Salva") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Annulla") } })
+}
+
+@Composable
+private fun NutritionPlanEditor(plan: NutritionPlan?, dismiss: () -> Unit, save: (NutritionPlan) -> Unit) {
+    var name by remember(plan?.id) { mutableStateOf(plan?.name.orEmpty()) }
+    var notes by remember(plan?.id) { mutableStateOf(plan?.notes.orEmpty()) }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(if (plan == null) "Nuovo piano" else "Modifica piano") },
+        text = {
+            Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it.take(180) }, label = { Text("Nome piano") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(notes, { notes = it.take(20000) }, label = { Text("Note (facoltative)") },
+                    modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 8)
+                Text("Un piano è un modello modificabile. Non aggiorna il diario finché non lo aggiungi a una giornata.", color = Muted, fontSize = 12.sp)
+            }
+        }, confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = {
+            save(NutritionPlan(plan?.id ?: newId(), name.trim(), notes.trim(), plan?.portions.orEmpty()))
+        }) { Text("Salva") } }, dismissButton = { TextButton(onClick = dismiss) { Text("Annulla") } })
+}
+
+@Composable
+private fun NutritionPortionRow(portion: NutritionPortion, edit: () -> Unit, remove: () -> Unit) {
+    val values = portion.values()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).clickable(onClick = edit).padding(vertical = 6.dp)) {
+            Text(portion.food.name, color = White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text("${nutritionLabel(portion.amount)} ${portion.food.unit} · P ${nutritionLabel(values.protein)} g · C ${nutritionLabel(values.carbs)} g · G ${nutritionLabel(values.fat)} g",
+                color = Muted, fontSize = 11.sp)
+        }
+        Text("${nutritionLabel(values.kcal)} kcal", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        IconButton(onClick = remove, modifier = Modifier.size(38.dp)) {
+            Icon(Icons.Default.Delete, "Rimuovi ${portion.food.name}", tint = Muted, modifier = Modifier.size(17.dp))
+        }
+    }
+}
+
+@Composable
+private fun NutritionMealCard(meal: String, portions: List<NutritionPortion>,
+    onAdd: () -> Unit, onEdit: (NutritionPortion) -> Unit, onRemove: (NutritionPortion) -> Unit) {
+    ProCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(meal, color = White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                if (portions.isNotEmpty()) Text("${nutritionLabel(portions.nutritionTotal().kcal)} kcal", color = Gold, fontSize = 12.sp)
+            }
+            TextButton(onClick = onAdd) {
+                Icon(Icons.Default.Add, null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(4.dp)); Text("Aggiungi")
+            }
+        }
+        if (portions.isEmpty()) Text("Nessun alimento", color = Muted, fontSize = 12.sp)
+        else portions.forEachIndexed { index, portion ->
+            if (index != 0) Separator()
+            NutritionPortionRow(portion, { onEdit(portion) }, { onRemove(portion) })
+        }
+    }
+}
+
+@Composable
+private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val data = store.data.nutrition
+    val today = java.time.LocalDate.now()
+    var day by remember { mutableStateOf(today) }
+    var page by remember { mutableIntStateOf(0) }
+    var search by remember { mutableStateOf("") }
+    var selectedPlanId by remember { mutableStateOf<String?>(null) }
+    val selectedPlan = data.plans.firstOrNull { it.id == selectedPlanId }
+    var picker by remember { mutableStateOf<NutritionDestination?>(null) }
+    var resumePicker by remember { mutableStateOf<NutritionDestination?>(null) }
+    var showFoodEditor by remember { mutableStateOf(false) }
+    var foodToEdit by remember { mutableStateOf<NutritionFood?>(null) }
+    var foodToDelete by remember { mutableStateOf<NutritionFood?>(null) }
+    var portionToEdit by remember { mutableStateOf<NutritionPortionAction?>(null) }
+    var portionToDelete by remember { mutableStateOf<NutritionPortionAction?>(null) }
+    var showPlanEditor by remember { mutableStateOf(false) }
+    var planToEdit by remember { mutableStateOf<NutritionPlan?>(null) }
+    var planToDelete by remember { mutableStateOf<NutritionPlan?>(null) }
+    var planToApply by remember { mutableStateOf<NutritionPlan?>(null) }
+    var saveDayAsPlan by remember { mutableStateOf(false) }
+    var graphDays by remember { mutableIntStateOf(7) }
+    var graphMetric by remember { mutableIntStateOf(0) }
+    val diaryPortions = remember(data.diary, day) { data.diary.filter { it.day == day.toString() }.map { it.portion } }
+    val diaryMeals = remember(diaryPortions) { diaryPortions.groupBy { it.meal } }
+    val visibleFoods = remember(data.foods, search) { data.foods.filter { normalizedName(it.name).contains(normalizedName(search)) }.sortedBy { normalizedName(it.name) } }
+    val dateFormat = java.time.format.DateTimeFormatter.ofPattern("EEE d MMMM yyyy", Locale.ITALY)
+    androidx.activity.compose.BackHandler {
+        when {
+            page == 2 && selectedPlanId != null -> selectedPlanId = null
+            page != 0 -> page = 0
+            else -> onBack()
+        }
+    }
+
+    fun commit(transform: (NutritionData) -> NutritionData): Boolean = runCatching {
+        store.editNutrition(transform(store.data.nutrition))
+        true
+    }.getOrElse {
+        Toast.makeText(ctx, "Impossibile salvare: controlla lo spazio disponibile e la dimensione dell’archivio.", Toast.LENGTH_LONG).show()
+        false
+    }
+    fun addPortion(destination: NutritionDestination, portion: NutritionPortion): Boolean =
+        commit { current ->
+            if (destination.planId == null) current.copy(diary = current.diary + NutritionDiaryEntry(destination.day, portion))
+            else current.copy(plans = current.plans.map { plan ->
+                if (plan.id == destination.planId) plan.copy(portions = plan.portions + portion) else plan
+            })
+        }
+    fun editPortion(action: NutritionPortionAction, update: (NutritionPortion) -> NutritionPortion?): Boolean =
+        commit { current ->
+            if (action.destination.planId == null) current.copy(diary = current.diary.mapNotNull { row ->
+                if (row.portion.id != action.portion.id) row
+                else update(row.portion)?.let { row.copy(portion = it) }
+            }) else current.copy(plans = current.plans.map { plan ->
+                if (plan.id != action.destination.planId) plan
+                else plan.copy(portions = plan.portions.mapNotNull { portion ->
+                    if (portion.id == action.portion.id) update(portion) else portion
+                })
+            })
+        }
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(11.dp)) {
+        item {
+            PageHeading("Alimentazione", "Diario personale e pasti riutilizzabili.")
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                listOf("Diario", "Alimenti", "Piani", "Grafici").forEachIndexed { index, label ->
+                    FilterChip(selected = page == index, onClick = { page = index }, label = { Text(label) })
+                }
+            }
+        }
+        when (page) {
+            0 -> {
+                item {
+                    ProCard(Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { day = day.minusDays(1) }, enabled = day.year > 1900) {
+                                Icon(Icons.Default.ChevronLeft, "Giorno precedente", tint = Gold)
+                            }
+                            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(if (day == today) "Oggi" else day.format(dateFormat), color = White,
+                                    fontWeight = FontWeight.Bold, fontSize = 15.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                                if (day == today) Text(day.format(dateFormat), color = Muted, fontSize = 11.sp)
+                            }
+                            IconButton(onClick = { day = day.plusDays(1) }, enabled = day < today) {
+                                Icon(Icons.Default.ChevronRight, "Giorno successivo", tint = Gold)
+                            }
+                        }
+                        if (day != today) TextButton(onClick = { day = today }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Torna a oggi") }
+                    }
+                }
+                item { NutritionTotalCard(diaryPortions.nutritionTotal(), diaryPortions.size, "Totale registrato") }
+                item {
+                    OutlinedButton(onClick = { page = 2 }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Default.List, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp))
+                        Text("Usa un piano alimentare")
+                    }
+                }
+                mealNames.forEach { meal ->
+                    item(key = "nutrition-meal-$meal") {
+                        val destination = NutritionDestination(day.toString(), meal)
+                        NutritionMealCard(meal, diaryMeals[meal].orEmpty(),
+                            onAdd = { picker = destination },
+                            onEdit = { portionToEdit = NutritionPortionAction(destination, it) },
+                            onRemove = { portionToDelete = NutritionPortionAction(destination, it) })
+                    }
+                }
+                if (diaryPortions.isNotEmpty()) item {
+                    OutlinedButton(onClick = { saveDayAsPlan = true; planToEdit = null; showPlanEditor = true },
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Default.Check, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
+                        Text("Salva questa giornata come piano")
+                    }
+                }
+            }
+            1 -> {
+                item {
+                    GoldButton("Nuovo alimento", Icons.Default.Add, { foodToEdit = null; showFoodEditor = true }, Modifier.fillMaxWidth())
+                }
+                item {
+                    OutlinedTextField(search, { search = it.take(180) }, label = { Text("Cerca alimento") },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    Text("${data.foods.size} alimenti personali", color = Muted, fontSize = 12.sp)
+                }
+                if (visibleFoods.isEmpty()) item {
+                    EmptyCard(Icons.Default.RestaurantMenu, if (data.foods.isEmpty()) "Archivio vuoto" else "Nessun risultato",
+                        if (data.foods.isEmpty()) "Aggiungi i tuoi alimenti dai dati nutrizionali in etichetta." else "Prova un altro nome.")
+                }
+                items(visibleFoods, key = { "food-${it.id}" }) { food ->
+                    ProCard(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).clickable { foodToEdit = food; showFoodEditor = true }) {
+                                Text(food.name, color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                Text("Per 100 ${food.unit} · ${nutritionLabel(food.per100.kcal)} kcal", color = Gold, fontSize = 12.sp)
+                            }
+                            IconButton(onClick = { foodToEdit = food; showFoodEditor = true }) {
+                                Icon(Icons.Default.Edit, "Modifica alimento", tint = Gold, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(onClick = { foodToDelete = food }) {
+                                Icon(Icons.Default.Delete, "Elimina alimento", tint = Muted, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Text("P ${nutritionLabel(food.per100.protein)} g · C ${nutritionLabel(food.per100.carbs)} g · G ${nutritionLabel(food.per100.fat)} g",
+                            color = Muted, fontSize = 12.sp)
+                    }
+                }
+            }
+            2 -> {
+                if (selectedPlan == null) {
+                    item { GoldButton("Nuovo piano", Icons.Default.Add, { planToEdit = null; saveDayAsPlan = false; showPlanEditor = true }, Modifier.fillMaxWidth()) }
+                    if (data.plans.isEmpty()) item {
+                        EmptyCard(Icons.Default.List, "Nessun piano", "Crea un modello con i tuoi pasti o salva una giornata del diario.")
+                    }
+                    items(data.plans, key = { "nutrition-plan-${it.id}" }) { plan ->
+                        Surface(onClick = { selectedPlanId = plan.id }, modifier = Modifier.fillMaxWidth(),
+                            shape = Shape, color = Panel, border = BorderStroke(1.dp, Line)) {
+                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(plan.name, color = White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                    Text(if (plan.portions.isEmpty()) "Modello da compilare" else "${plan.portions.size} porzioni · ${nutritionLabel(plan.portions.nutritionTotal().kcal)} kcal",
+                                        color = Muted, fontSize = 12.sp)
+                                }
+                                Icon(Icons.Default.ChevronRight, null, tint = Gold)
+                            }
+                        }
+                    }
+                } else {
+                    val plan = selectedPlan
+                    item {
+                        TextButton(onClick = { selectedPlanId = null }) {
+                            Icon(Icons.Default.ArrowBack, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(5.dp)); Text("Tutti i piani")
+                        }
+                        ProCard(Modifier.fillMaxWidth()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(plan.name, color = White, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { planToEdit = plan; saveDayAsPlan = false; showPlanEditor = true }) {
+                                    Icon(Icons.Default.Edit, "Modifica piano", tint = Gold)
+                                }
+                                IconButton(onClick = { planToDelete = plan }) { Icon(Icons.Default.Delete, "Elimina piano", tint = Muted) }
+                            }
+                            if (plan.notes.isNotBlank()) {
+                                var expanded by remember(plan.id) { mutableStateOf(false) }
+                                Text(plan.notes, color = Muted, fontSize = 13.sp, maxLines = if (expanded) Int.MAX_VALUE else 5,
+                                    overflow = TextOverflow.Ellipsis)
+                                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Riduci note" else "Leggi note") }
+                            }
+                        }
+                    }
+                    item { NutritionTotalCard(plan.portions.nutritionTotal(), plan.portions.size, "Totale del modello") }
+                    item {
+                        GoldButton("Aggiungi al diario del ${day.format(java.time.format.DateTimeFormatter.ofPattern("dd/MM", Locale.ITALY))}",
+                            Icons.Default.Check, { planToApply = plan }, Modifier.fillMaxWidth(), enabled = plan.portions.isNotEmpty())
+                    }
+                    mealNames.forEach { meal ->
+                        item(key = "nutrition-plan-${plan.id}-$meal") {
+                            val destination = NutritionDestination(day.toString(), meal, plan.id)
+                            NutritionMealCard(meal, plan.portions.filter { it.meal == meal },
+                                onAdd = { picker = destination },
+                                onEdit = { portionToEdit = NutritionPortionAction(destination, it) },
+                                onRemove = { portionToDelete = NutritionPortionAction(destination, it) })
+                        }
+                    }
+                }
+            }
+            3 -> {
+                item {
+                    ProCard(Modifier.fillMaxWidth()) {
+                        SectionHeading("Andamento registrato")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = graphDays == 7, onClick = { graphDays = 7 }, label = { Text("7 giorni") })
+                            FilterChip(selected = graphDays == 30, onClick = { graphDays = 30 }, label = { Text("30 giorni") })
+                        }
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Energia", "Proteine", "Carboidrati", "Grassi").forEachIndexed { index, label ->
+                                FilterChip(selected = graphMetric == index, onClick = { graphMetric = index }, label = { Text(label) })
+                            }
+                        }
+                        NutritionHistoryGraph(data.diary, today, graphDays, graphMetric)
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+
+    picker?.let { destination -> NutritionFoodPicker(data.foods, destination.meal,
+        dismiss = { picker = null },
+        onNewFood = { resumePicker = destination; picker = null; foodToEdit = null; showFoodEditor = true },
+        save = { food, amount ->
+            if (addPortion(destination, NutritionPortion(meal = destination.meal, food = food, amount = amount))) picker = null
+        }) }
+    if (showFoodEditor) NutritionFoodEditor(foodToEdit, dismiss = { showFoodEditor = false; resumePicker = null }, save = { food ->
+        if (commit { current -> current.copy(foods =
+            if (current.foods.any { it.id == food.id }) current.foods.map { if (it.id == food.id) food else it }
+            else current.foods + food) }) {
+            showFoodEditor = false
+            picker = resumePicker
+            resumePicker = null
+        }
+    })
+    foodToDelete?.let { food -> AlertDialog(onDismissRequest = { foodToDelete = null },
+        title = { Text("Rimuovere l’alimento?") }, text = { Text("Viene eliminato dall’archivio, ma le porzioni già registrate e i modelli restano invariati.") },
+        confirmButton = { TextButton(onClick = {
+            if (commit { it.copy(foods = it.foods.filterNot { row -> row.id == food.id }) }) foodToDelete = null
+        }) { Text("Rimuovi", color = Red) } }, dismissButton = { TextButton(onClick = { foodToDelete = null }) { Text("Annulla") } }) }
+    portionToEdit?.let { action -> NutritionPortionEditor(action, { portionToEdit = null }) { amount ->
+        if (editPortion(action) { it.copy(amount = amount) }) portionToEdit = null
+    } }
+    portionToDelete?.let { action -> AlertDialog(onDismissRequest = { portionToDelete = null },
+        title = { Text("Rimuovere la porzione?") }, text = { Text(action.portion.food.name) },
+        confirmButton = { TextButton(onClick = { if (editPortion(action) { null }) portionToDelete = null }) { Text("Rimuovi", color = Red) } },
+        dismissButton = { TextButton(onClick = { portionToDelete = null }) { Text("Annulla") } }) }
+    if (showPlanEditor) NutritionPlanEditor(planToEdit, dismiss = { showPlanEditor = false; saveDayAsPlan = false }, save = { edited ->
+        val plan = if (saveDayAsPlan) edited.copy(portions = diaryPortions.map { it.copy(id = newId()) }) else edited
+        if (commit { current -> current.copy(plans = if (current.plans.any { it.id == plan.id })
+                current.plans.map { if (it.id == plan.id) plan else it } else current.plans + plan) }) {
+            showPlanEditor = false
+            saveDayAsPlan = false
+            selectedPlanId = plan.id
+            page = 2
+        }
+    })
+    planToDelete?.let { plan -> AlertDialog(onDismissRequest = { planToDelete = null },
+        title = { Text("Eliminare il piano?") }, text = { Text("Le porzioni già copiate nel diario restano salvate.") },
+        confirmButton = { TextButton(onClick = {
+            if (commit { it.copy(plans = it.plans.filterNot { row -> row.id == plan.id }) }) {
+                selectedPlanId = null; planToDelete = null
+            }
+        }) { Text("Elimina", color = Red) } }, dismissButton = { TextButton(onClick = { planToDelete = null }) { Text("Annulla") } }) }
+    planToApply?.let { plan -> AlertDialog(onDismissRequest = { planToApply = null },
+        title = { Text("Aggiungere il piano al diario?") },
+        text = { Text("Aggiunge ${plan.portions.size} porzioni alla data ${day.format(dateFormat)} senza cancellare quelle già presenti. Conferma solo gli alimenti effettivamente consumati; potrai modificare le quantità.") },
+        confirmButton = { TextButton(onClick = {
+            if (commit { current -> current.copy(diary = current.diary + plan.portions.map {
+                    NutritionDiaryEntry(day.toString(), it.copy(id = newId()))
+                }) }) {
+                planToApply = null; page = 0
+            }
+        }) { Text("Aggiungi") } }, dismissButton = { TextButton(onClick = { planToApply = null }) { Text("Annulla") } }) }
+}
+
+@Composable
+private fun NutritionHistoryGraph(entries: List<NutritionDiaryEntry>, today: java.time.LocalDate, days: Int, metric: Int) {
+    val rows = remember(entries, today, days) {
+        val byDay = entries.groupBy { it.day }
+        (0 until days).map { offset ->
+            val date = today.minusDays(offset.toLong())
+            val portions = byDay[date.toString()].orEmpty().map { it.portion }
+            date to portions.takeIf { it.isNotEmpty() }?.nutritionTotal()
+        }.reversed()
+    }
+    fun value(total: NutritionValues): Double = when (metric) {
+        1 -> total.protein
+        2 -> total.carbs
+        3 -> total.fat
+        else -> total.kcal
+    }
+    val unit = if (metric == 0) "kcal" else "g"
+    val tint = when (metric) { 1 -> proteinColor; 2 -> carbsColor; 3 -> fatColor; else -> Gold }
+    val max = rows.mapNotNull { it.second?.let(::value) }.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
+    val count = rows.count { it.second != null }
+    val label = java.time.format.DateTimeFormatter.ofPattern("dd/MM", Locale.ITALY)
+    Text("$count giorni con dati registrati su $days", color = Muted, fontSize = 12.sp)
+    if (count == 0) {
+        Text("Registra alcuni pasti per visualizzare l’andamento.", color = Muted, fontSize = 13.sp)
+    } else {
+        rows.forEach { (date, total) ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(date.format(label), color = Muted, fontSize = 11.sp, modifier = Modifier.width(43.dp))
+                if (total == null) {
+                    Spacer(Modifier.weight(1f).height(5.dp).background(Line.copy(alpha = .4f), CircleShape))
+                    Text("—", color = Muted, fontSize = 11.sp, modifier = Modifier.widthIn(min = 65.dp))
+                } else {
+                    val amount = value(total)
+                    LinearProgressIndicator(progress = (amount / max).toFloat().coerceIn(0f, 1f),
+                        modifier = Modifier.weight(1f).height(7.dp).clip(CircleShape), color = tint, trackColor = Line)
+                    Text("${nutritionLabel(amount)} $unit", color = White, fontSize = 11.sp,
+                        modifier = Modifier.widthIn(min = 65.dp), textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                }
+            }
+        }
+    }
+    Text("I giorni senza registrazioni non sono considerati valori zero. I grafici mostrano i dati inseriti, non obiettivi consigliati.",
+        color = Muted, fontSize = 11.sp)
 }
 
 // Native video overlay: the WebView lives directly in the Activity's hardware
