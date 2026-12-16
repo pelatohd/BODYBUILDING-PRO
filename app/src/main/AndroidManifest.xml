@@ -18,5 +18,13 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-initiated bodybuilding workout rest countdown with timed audible alerts" />
         </service>
+        <provider
+            android:name=".SmartNutritionFileProvider"
+            android:authorities="${applicationId}.nutritionfiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/nutrition_file_paths" />
+        </provider>
     </application>
 </manifest>

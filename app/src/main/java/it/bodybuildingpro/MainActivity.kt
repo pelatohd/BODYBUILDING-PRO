@@ -61,6 +61,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,7 +83,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 2.1 — Archivio esercizi ampliato; allenamento e alimentazione offline.
+// BODYBUILDING PRO 2.2 — Smart Nutrition; archivio, allenamento e diario offline.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -183,7 +184,7 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
     val ctx = LocalContext.current
     val store = remember(ctx) { WorkoutStore(ctx.applicationContext) }
     val scope = rememberCoroutineScope()
-    var tab by remember { mutableIntStateOf(if (timerOpenRequest > 0) 4 else 0) }
+    var tab by rememberSaveable { mutableStateOf(if (timerOpenRequest > 0) 4 else 0) }
     LaunchedEffect(timerOpenRequest) { if (timerOpenRequest > 0) tab = 4 }
     LaunchedEffect(store) { store.checkpoint() }
     var selectedMuscle by remember { mutableStateOf("Tutti") }
@@ -258,6 +259,10 @@ fun BodybuildingPro(timerOpenRequest: Int = 0, onStartTimer: () -> Unit = {}) {
     fun clearPersonalData() {
         try {
             store.clearAll()
+            runCatching {
+                smartCameraDir(ctx).listFiles()?.forEach { if (it.isFile) it.delete() }
+                java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(SMART_KEY_ALIAS) }
+            }
             RestTimerService.reset(ctx, 90)
             runCatching {
                 android.webkit.CookieManager.getInstance().removeAllCookies(null)
@@ -1661,11 +1666,31 @@ private data class NutritionPlan(
     val notes: String = "",
     val portions: List<NutritionPortion> = emptyList()
 )
+private data class NutritionScanRecord(
+    val id: String = newId(), val day: String, val meal: String, val title: String, val source: String,
+    val portionIds: List<String>, val thumbnail: String = ""
+)
 private data class NutritionData(
     val foods: List<NutritionFood> = emptyList(),
     val diary: List<NutritionDiaryEntry> = emptyList(),
-    val plans: List<NutritionPlan> = emptyList()
+    val plans: List<NutritionPlan> = emptyList(),
+    val scans: List<NutritionScanRecord> = emptyList()
 )
+
+// Keep scan cards linked only to still-present diary portions. Limit thumbnail
+// bytes, not meal records; old photos can be dropped, never nutritional entries.
+private fun compactScans(records: List<NutritionScanRecord>, diary: List<NutritionDiaryEntry>): List<NutritionScanRecord> {
+    val byId = diary.associateBy { it.portion.id }
+    var remaining = 100
+    return records.distinctBy { it.id }.asReversed().mapNotNull { record ->
+        val ids = record.portionIds.distinct().filter { id -> byId[id]?.day == record.day }
+        if (ids.isEmpty()) null else {
+            val keepPhoto = record.thumbnail.isNotBlank() && record.thumbnail.length <= 24000 && remaining > 0
+            if (keepPhoto) remaining--
+            record.copy(portionIds = ids, thumbnail = if (keepPhoto) record.thumbnail else "")
+        }
+    }.asReversed()
+}
 
 private fun List<NutritionPortion>.nutritionTotal(): NutritionValues =
     fold(NutritionValues()) { total, portion -> total + portion.values() }
@@ -1679,10 +1704,14 @@ private fun NutritionPortion.json() = JSONObject().put("id", id).put("meal", mea
 private fun NutritionDiaryEntry.json() = JSONObject().put("day", day).put("portion", portion.json())
 private fun NutritionPlan.json() = JSONObject().put("id", id).put("name", name).put("notes", notes)
     .put("portions", WorkbookJsonArray(portions.map { it.json() }))
+private fun NutritionScanRecord.json() = JSONObject().put("id", id).put("day", day).put("meal", meal)
+    .put("title", title).put("source", source).put("thumbnail", thumbnail)
+    .put("portionIds", JSONArray().also { a -> portionIds.forEach { a.put(it) } })
 private fun NutritionData.json() = JSONObject()
     .put("foods", WorkbookJsonArray(foods.map { it.json() }))
     .put("diary", WorkbookJsonArray(diary.map { it.json() }))
     .put("plans", WorkbookJsonArray(plans.map { it.json() }))
+    .put("scans", WorkbookJsonArray(scans.map { it.json() }))
 
 private fun nutritionNumber(raw: String, maximum: Double = 10000.0): Double? =
     raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..maximum }
@@ -1724,7 +1753,22 @@ private fun readNutrition(root: JSONObject): NutritionData {
         NutritionPlan(id, name, it.limited("notes", 20000),
             (it.optJSONArray("portions") ?: JSONArray()).objects(200).map(::readNutritionPortion).distinctBy { row -> row.id })
     }.distinctBy { it.id }
-    return NutritionData(foods, diary, plans)
+    val scans = (o.optJSONArray("scans") ?: JSONArray()).objects(15000).mapNotNull { scan ->
+        runCatching {
+            val id = scan.limited("id", 120)
+            val day = scan.limited("day", 10)
+            val meal = scan.limited("meal", 80)
+            val title = scan.limited("title", 180)
+            val source = scan.stringValue("source").takeIf { it in listOf("ai", "label", "off", "manual") } ?: "manual"
+            require(id.isNotBlank() && title.isNotBlank() && meal in mealNames && runCatching { java.time.LocalDate.parse(day) }.isSuccess)
+            val ids = scan.getJSONArray("portionIds")
+            require(ids.length() in 1..20)
+            val portionIds = (0 until ids.length()).map { ids.getString(it).take(120) }
+            val thumbnail = scan.optString("thumbnail").takeIf { it.length <= 24000 && it.startsWith("/9j/") } ?: ""
+            NutritionScanRecord(id, day, meal, title, source, portionIds, thumbnail)
+        }.getOrNull()
+    }
+    return NutritionData(foods, diary, plans, compactScans(scans, diary))
 }
 
 // Older Gym Tracker diet exports have free-text ON/OFF meal descriptions,
@@ -1758,7 +1802,7 @@ private fun mergeNutrition(current: NutritionData, incoming: NutritionData): Nut
                 saved.name == incomingPlan.name && saved.notes == incomingPlan.notes) }
     }).distinctBy { it.id }
     require(foods.size <= 3000 && diary.size <= 15000 && plans.size <= 250) { "Archivio alimentare troppo grande" }
-    return NutritionData(foods, diary, plans)
+    return NutritionData(foods, diary, plans, compactScans(current.scans + incoming.scans, diary))
 }
 
 private fun fromBasic(ex: Exercise): WorkoutExercise {
@@ -2297,7 +2341,7 @@ private class WorkoutStore(context: Context) {
     fun editNutrition(next: NutritionData) {
         require(next.foods.size <= 3000 && next.diary.size <= 15000 && next.plans.size <= 250 &&
             next.plans.all { it.portions.size <= 200 }) { "Archivio alimentare troppo grande" }
-        save(data.copy(nutrition = next))
+        save(data.copy(nutrition = next.copy(scans = compactScans(next.scans, next.diary))))
     }
     fun exportText(): String {
         val clock = data.workoutClock?.pausedAt(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount)
@@ -2531,7 +2575,7 @@ private fun WorkoutPlansScreen(
         AlertDialog(onDismissRequest = { erase = false }, title = { Text("Ripristinare l’app?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Cancella definitivamente tutte le schede, gli esercizi personalizzati, i carichi, le serie, lo storico, le sessioni, il diario alimentare, gli alimenti e i piani salvati nell’app. Il recupero automatico torna disattivato. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
+                    Text("Cancella definitivamente tutte le schede, gli esercizi personalizzati, i carichi, le serie, lo storico, le sessioni, il diario alimentare, le foto dei pasti, gli alimenti, i piani e la configurazione del servizio IA salvati nell’app. Il recupero automatico torna disattivato. Rimarranno l’archivio di base, le immagini e il timer. I file JSON/PDF già esportati non verranno eliminati.")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = accept, onCheckedChange = { accept = it })
                         Text("Ho un backup o accetto di perdere i dati.", modifier = Modifier.weight(1f))
@@ -3199,8 +3243,11 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val data = store.data.nutrition
     val today = java.time.LocalDate.now()
-    var day by remember { mutableStateOf(today) }
-    var page by remember { mutableIntStateOf(0) }
+    var dayIso by rememberSaveable { mutableStateOf(today.toString()) }
+    val day = runCatching { java.time.LocalDate.parse(dayIso) }.getOrDefault(today)
+    var page by rememberSaveable { mutableStateOf(0) }
+    var smartOpen by rememberSaveable { mutableStateOf(false) }
+    var smartDay by rememberSaveable { mutableStateOf(today.toString()) }
     var search by remember { mutableStateOf("") }
     var selectedPlanId by remember { mutableStateOf<String?>(null) }
     val selectedPlan = data.plans.firstOrNull { it.id == selectedPlanId }
@@ -3224,6 +3271,7 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
     val dateFormat = java.time.format.DateTimeFormatter.ofPattern("EEE d MMMM yyyy", Locale.ITALY)
     androidx.activity.compose.BackHandler {
         when {
+            smartOpen -> smartOpen = false
             page == 2 && selectedPlanId != null -> selectedPlanId = null
             page != 0 -> page = 0
             else -> onBack()
@@ -3257,6 +3305,26 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
             })
         }
 
+    if (smartOpen) {
+        SmartNutritionScreen(day = smartDay, close = { smartOpen = false; page = 0 }) { title, meal, source, portions, thumbnail, favorite ->
+            val saved = commit { current ->
+                val scan = NutritionScanRecord(day = smartDay, meal = meal, title = title, source = source,
+                    portionIds = portions.map { it.id }, thumbnail = thumbnail)
+                val entries = portions.map { NutritionDiaryEntry(smartDay, it) }
+                val nextPlans = if (favorite) current.plans + NutritionPlan(name = title,
+                    notes = smartSourceLabel(source), portions = portions.map { it.copy(id = newId()) }) else current.plans
+                current.copy(diary = current.diary + entries, plans = nextPlans,
+                    scans = current.scans + scan)
+            }
+            if (saved) {
+                dayIso = smartDay
+                Toast.makeText(ctx, "Pasto salvato nel diario", Toast.LENGTH_SHORT).show()
+            }
+            saved
+        }
+        return
+    }
+
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(11.dp)) {
         item {
@@ -3273,7 +3341,7 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
                 item {
                     ProCard(Modifier.fillMaxWidth()) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { day = day.minusDays(1) }, enabled = day.year > 1900) {
+                            IconButton(onClick = { dayIso = day.minusDays(1).toString() }, enabled = day.year > 1900) {
                                 Icon(Icons.Default.ChevronLeft, "Giorno precedente", tint = Gold)
                             }
                             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -3281,14 +3349,32 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
                                     fontWeight = FontWeight.Bold, fontSize = 15.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                                 if (day == today) Text(day.format(dateFormat), color = Muted, fontSize = 11.sp)
                             }
-                            IconButton(onClick = { day = day.plusDays(1) }, enabled = day < today) {
+                            IconButton(onClick = { dayIso = day.plusDays(1).toString() }, enabled = day < today) {
                                 Icon(Icons.Default.ChevronRight, "Giorno successivo", tint = Gold)
                             }
                         }
-                        if (day != today) TextButton(onClick = { day = today }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Torna a oggi") }
+                        if (day != today) TextButton(onClick = { dayIso = today.toString() }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Torna a oggi") }
                     }
                 }
                 item { NutritionTotalCard(diaryPortions.nutritionTotal(), diaryPortions.size, "Totale registrato") }
+                item {
+                    ProCard(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconTile(Icons.Default.CameraAlt)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Smart Nutrition", color = White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                Text("Foto, etichetta o codice a barre", color = Muted, fontSize = 12.sp)
+                            }
+                        }
+                        GoldButton("Registra pasto", Icons.Default.Add, { smartDay = day.toString(); smartOpen = true }, Modifier.fillMaxWidth())
+                    }
+                }
+                val scanCards = data.scans.filter { it.day == day.toString() }
+                if (scanCards.isNotEmpty()) item { SectionHeading("Pasti acquisiti") }
+                items(scanCards, key = { "scan-" + it.id }) { record ->
+                    SmartScanCard(record, diaryPortions.filter { it.id in record.portionIds })
+                }
                 item {
                     OutlinedButton(onClick = { page = 2 }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                         Icon(Icons.Default.List, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp))
@@ -3935,5 +4021,533 @@ private class NativeWorkoutVideo(
             child.importantForAccessibility = previous
         }
         accessibilityStates.clear()
+    }
+}
+
+// --- BODYBUILDING PRO 2.2 : Smart Nutrition ---
+// Only explicit requests send photos. No provider API key is stored on the phone.
+// A subclass avoids platform-specific problems with declaring FileProvider directly.
+class SmartNutritionFileProvider : androidx.core.content.FileProvider()
+
+private data class SmartConfig(val url: String = "", val token: String = "") {
+    fun ready() = smartValidUrl(url) && token.matches(Regex("[A-Za-z0-9_-]{24,256}")) && !token.startsWith("sk-")
+}
+private fun smartValidUrl(value: String): Boolean = runCatching {
+    val u = java.net.URI(value.trim())
+    u.scheme.equals("https", true) && !u.host.isNullOrBlank() &&
+        u.rawUserInfo == null && u.rawQuery == null && u.rawFragment == null
+}.getOrDefault(false)
+private const val SMART_KEY_ALIAS = "bbpro.smartnutrition.access.v1"
+private fun smartSecretKey(): javax.crypto.SecretKey {
+    val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    (ks.getKey(SMART_KEY_ALIAS, null) as? javax.crypto.SecretKey)?.let { return it }
+    val generator = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore")
+    generator.init(android.security.keystore.KeyGenParameterSpec.Builder(
+        SMART_KEY_ALIAS, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+            android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+    ).setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE).build())
+    return generator.generateKey()
+}
+private fun smartEncode(bytes: ByteArray) = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+private fun smartDecode(value: String) = android.util.Base64.decode(value, android.util.Base64.DEFAULT)
+private fun loadSmartConfig(ctx: Context): SmartConfig {
+    val prefs = ctx.getSharedPreferences("bbpro", Context.MODE_PRIVATE)
+    val token = runCatching {
+        val encrypted = prefs.getString("smart_token_enc", "").orEmpty().split(":")
+        require(encrypted.size == 2)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, smartSecretKey(),
+            javax.crypto.spec.GCMParameterSpec(128, smartDecode(encrypted[0])))
+        String(cipher.doFinal(smartDecode(encrypted[1])), Charsets.UTF_8)
+    }.getOrDefault("")
+    return SmartConfig(prefs.getString("smart_url", "").orEmpty(), token)
+}
+private fun saveSmartConfig(ctx: Context, config: SmartConfig) {
+    require(config.ready()) { "Indirizzo HTTPS o token non valido" }
+    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, smartSecretKey())
+    val encrypted = smartEncode(cipher.iv) + ":" + smartEncode(cipher.doFinal(config.token.toByteArray(Charsets.UTF_8)))
+    check(ctx.getSharedPreferences("bbpro", Context.MODE_PRIVATE).edit()
+        .putString("smart_url", config.url.trim().trimEnd('/')).putString("smart_token_enc", encrypted).commit())
+}
+private fun smartCameraDir(ctx: Context) = java.io.File(ctx.cacheDir, "nutrition_camera").apply { mkdirs() }
+private fun smartCameraFile(ctx: Context, name: String?): java.io.File? =
+    name?.takeIf { it.matches(Regex("scan_[A-Za-z0-9_-]+[.]jpg")) }?.let { java.io.File(smartCameraDir(ctx), it) }
+
+private fun smartBitmap(ctx: Context, uri: android.net.Uri): android.graphics.Bitmap {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Immagine non leggibile" }
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2000) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888 }
+    val original = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        ?: error("Immagine non leggibile")
+    val orientation = runCatching {
+        ctx.contentResolver.openInputStream(uri)?.use {
+            android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+        } ?: 1
+    }.getOrDefault(1)
+    val matrix = android.graphics.Matrix()
+    when (orientation) {
+        2 -> matrix.setScale(-1f, 1f)
+        3 -> matrix.setRotate(180f)
+        4 -> matrix.setScale(1f, -1f)
+        5 -> { matrix.setRotate(90f); matrix.postScale(-1f, 1f) }
+        6 -> matrix.setRotate(90f)
+        7 -> { matrix.setRotate(270f); matrix.postScale(-1f, 1f) }
+        8 -> matrix.setRotate(270f)
+    }
+    val rotated = if (matrix.isIdentity) original else android.graphics.Bitmap.createBitmap(
+        original, 0, 0, original.width, original.height, matrix, true)
+    val ratio = minOf(1f, 1600f / maxOf(rotated.width, rotated.height))
+    return if (ratio == 1f) rotated else android.graphics.Bitmap.createScaledBitmap(
+        rotated, (rotated.width * ratio).toInt().coerceAtLeast(1), (rotated.height * ratio).toInt().coerceAtLeast(1), true)
+}
+private fun smartJpeg(bitmap: android.graphics.Bitmap, maxSide: Int, quality: Int): ByteArray {
+    val ratio = minOf(1f, maxSide.toFloat() / maxOf(bitmap.width, bitmap.height))
+    val image = if (ratio == 1f) bitmap else android.graphics.Bitmap.createScaledBitmap(
+        bitmap, (bitmap.width * ratio).toInt().coerceAtLeast(1), (bitmap.height * ratio).toInt().coerceAtLeast(1), true)
+    return java.io.ByteArrayOutputStream().use { out ->
+        check(image.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, out)); out.toByteArray()
+    }
+}
+private fun smartThumbnail(bitmap: android.graphics.Bitmap?): String {
+    if (bitmap == null) return ""
+    return runCatching {
+        val bytes = smartJpeg(bitmap, 220, 45)
+        if (bytes.size <= 18000) smartEncode(bytes) else ""
+    }.getOrDefault("")
+}
+private fun smartRequest(config: SmartConfig, route: String, payload: JSONObject): JSONObject {
+    require(config.ready()) { "Configura prima il servizio Smart Nutrition." }
+    require(route in listOf("analyze", "barcode"))
+    val url = java.net.URL(config.url.trimEnd('/') + "/" + route)
+    val connection = url.openConnection() as javax.net.ssl.HttpsURLConnection
+    try {
+        connection.requestMethod = "POST"
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 15000
+        connection.readTimeout = 70000
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.setRequestProperty("Accept", "application/json")
+        connection.setRequestProperty("Authorization", "Bearer " + config.token)
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 4_000_000) { "Foto troppo grande." }
+        connection.setFixedLengthStreamingMode(bytes.size)
+        connection.outputStream.use { it.write(bytes) }
+        val status = connection.responseCode
+        val body = (if (status in 200..299) connection.inputStream else connection.errorStream)?.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(4096)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                require(out.size() + n <= 256000) { "Risposta troppo grande." }
+                out.write(buffer, 0, n)
+            }
+            out.toString("UTF-8")
+        }.orEmpty()
+        if (status !in 200..299) {
+            val message = runCatching { JSONObject(body).optString("error").take(240) }.getOrDefault("")
+            error(message.ifBlank { "Il servizio non è disponibile (HTTP $status)." })
+        }
+        return JSONObject(body)
+    } finally { connection.disconnect() }
+}
+
+private data class SmartIngredient(
+    val id: String = newId(), val name: String = "", val unit: String = "g",
+    val amount: String = "", val kcal: String = "", val protein: String = "",
+    val carbs: String = "", val fat: String = ""
+) {
+    fun portion(meal: String): NutritionPortion? {
+        val quantity = nutritionNumber(amount)?.takeIf { it >= 0.001 } ?: return null
+        val k = nutritionNumber(kcal, 1000.0) ?: return null
+        val p = nutritionNumber(protein, 100.0) ?: return null
+        val c = nutritionNumber(carbs, 100.0) ?: return null
+        val f = nutritionNumber(fat, 100.0) ?: return null
+        if (name.isBlank() || p + c + f > 105.0 || unit !in listOf("g", "ml")) return null
+        return NutritionPortion(id = id, meal = meal,
+            food = NutritionFood(id = id, name = name.trim(), unit = unit, per100 = NutritionValues(k, p, c, f)),
+            amount = quantity)
+    }
+}
+private data class SmartResult(val title: String, val source: String, val notes: String, val barcode: String,
+    val ingredients: List<SmartIngredient>)
+private fun smartResult(o: JSONObject): SmartResult {
+    val ingredients = o.getJSONArray("ingredients").objects(20).map { row ->
+        fun num(key: String, max: Double): String = row.optDouble(key, Double.NaN)
+            .takeIf { it.isFinite() && it in 0.0..max }?.let(::editableNumber).orEmpty()
+        SmartIngredient(name = row.optString("name").take(180), unit = if (row.optString("unit") == "ml") "ml" else "g",
+            amount = num("amount", 10000.0), kcal = num("kcal", 1000.0), protein = num("protein", 100.0),
+            carbs = num("carbs", 100.0), fat = num("fat", 100.0))
+    }
+    val source = o.optString("source").takeIf { it in listOf("ai", "label", "off", "barcode_image") } ?: "ai"
+    return SmartResult(o.optString("title").take(180), source, o.optString("notes").take(1000),
+        o.optString("barcode").filter { it in '0'..'9' }.take(14), ingredients)
+}
+private fun smartValidBarcode(code: String): Boolean {
+    if (code.length !in listOf(8, 12, 13, 14) || code.any { it !in '0'..'9' }) return false
+    val sum = code.dropLast(1).reversed().mapIndexed { i, char -> (char - '0') * if (i % 2 == 0) 3 else 1 }.sum()
+    return (10 - sum % 10) % 10 == code.last() - '0'
+}
+
+@Composable
+private fun SmartConfigDialog(config: SmartConfig, dismiss: () -> Unit, save: (SmartConfig) -> Unit, clear: () -> Unit) {
+    var url by remember { mutableStateOf(config.url) }
+    var token by remember { mutableStateOf(config.token) }
+    val next = SmartConfig(url.trim(), token.trim())
+    AlertDialog(onDismissRequest = dismiss, title = { Text("Configura servizio IA") },
+        text = {
+            Column(Modifier.heightIn(max = 430.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Inserisci indirizzo HTTPS e token privato del tuo servizio. Non inserire la chiave API OpenAI.", color = Muted, fontSize = 13.sp)
+                OutlinedTextField(url, { url = it.take(500) }, label = { Text("Indirizzo HTTPS") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(token, { token = it.take(256) }, label = { Text("Token del servizio") },
+                    singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth())
+                Text("La chiave IA resta sul server. L'analisi usa Internet e può comportare costi.", color = Muted, fontSize = 12.sp)
+                if (config.url.isNotBlank()) TextButton(onClick = clear) { Text("Rimuovi configurazione", color = Red) }
+            }
+        },
+        confirmButton = { TextButton(enabled = next.ready(), onClick = { save(next) }) { Text("Salva") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Annulla") } })
+}
+@Composable
+private fun SmartIngredientDialog(item: SmartIngredient, close: () -> Unit, save: (SmartIngredient) -> Unit) {
+    var row by remember(item.id) { mutableStateOf(item) }
+    AlertDialog(onDismissRequest = close, title = { Text(if (item.name.isBlank()) "Nuovo ingrediente" else "Correggi ingrediente") },
+        text = {
+            Column(Modifier.heightIn(max = 470.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(row.name, { row = row.copy(name = it.take(180)) }, label = { Text("Alimento") }, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("g", "ml").forEach { unit -> ProChip(unit, row.unit == unit) { row = row.copy(unit = unit) } }
+                }
+                NutritionNumberField(row.amount, { row = row.copy(amount = it) }, "Quantità (" + row.unit + ")")
+                Text("VALORI PER 100 " + row.unit, color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                NutritionNumberField(row.kcal, { row = row.copy(kcal = it) }, "Energia (kcal)")
+                NutritionNumberField(row.protein, { row = row.copy(protein = it) }, "Proteine (g)")
+                NutritionNumberField(row.carbs, { row = row.copy(carbs = it) }, "Carboidrati (g)")
+                NutritionNumberField(row.fat, { row = row.copy(fat = it) }, "Grassi (g)")
+                val portion = row.portion("Altro")
+                if (portion == null) Text("Completa i dati mancanti. Usa 0 solo quando sai che il valore è zero.", color = Muted, fontSize = 12.sp)
+                else Text("Totale porzione: " + nutritionLabel(portion.values().kcal) + " kcal", color = Gold, fontWeight = FontWeight.Bold)
+            }
+        }, confirmButton = { TextButton(enabled = row.portion("Altro") != null, onClick = { save(row) }) { Text("Conferma") } },
+        dismissButton = { TextButton(onClick = close) { Text("Annulla") } })
+}
+private fun smartSourceLabel(source: String) = when(source) {
+    "label" -> "Etichetta fotografata"
+    "off" -> "Open Food Facts"
+    "manual" -> "Inserimento manuale"
+    else -> "Stima da fotografia · IA"
+}
+
+@Composable
+private fun SmartNutritionScreen(day: String, close: () -> Unit,
+    save: (String, String, String, List<NutritionPortion>, String, Boolean) -> Boolean) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var config by remember { mutableStateOf(loadSmartConfig(ctx)) }
+    var showSettings by remember { mutableStateOf(false) }
+    var mode by rememberSaveable { mutableStateOf("food") }
+    var pendingCamera by rememberSaveable { mutableStateOf<String?>(null) }
+    var photo by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var barcode by rememberSaveable { mutableStateOf("") }
+    var rows by remember { mutableStateOf<List<SmartIngredient>>(emptyList()) }
+    var review by remember { mutableStateOf(false) }
+    var title by remember { mutableStateOf("") }
+    var source by remember { mutableStateOf("manual") }
+    var notes by remember { mutableStateOf("") }
+    var meal by rememberSaveable { mutableStateOf("Pranzo") }
+    var favorite by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<SmartIngredient?>(null) }
+    var confirmClose by remember { mutableStateOf(false) }
+
+    fun clearDraft() {
+        rows = emptyList(); review = false; title = ""; notes = ""; source = "manual"; photo = null; status = ""; barcode = ""; favorite = false
+    }
+    fun finishResult(result: SmartResult) {
+        if (result.source == "barcode_image") {
+            barcode = result.barcode
+            status = if (barcode.isBlank()) "Cifre non leggibili. Inserisci il codice manualmente."
+                else "Controlla le cifre riconosciute e premi Cerca prodotto."
+            return
+        }
+        rows = result.ingredients
+        title = result.title.ifBlank { if (mode == "food") "Pasto da verificare" else "Alimento da verificare" }
+        notes = result.notes
+        source = result.source
+        review = true
+        status = if (rows.isEmpty()) "Nessun ingrediente riconosciuto. Puoi aggiungerlo manualmente." else ""
+    }
+    fun decodePhoto(uri: android.net.Uri, deleteAfter: java.io.File? = null) {
+        busy = true; status = "Preparazione foto…"
+        scope.launch {
+            try {
+                photo = withContext(Dispatchers.IO) { smartBitmap(ctx, uri) }
+                status = ""
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { status = "Immagine non leggibile. Riprova con una nuova foto." }
+            finally { deleteAfter?.delete(); busy = false }
+        }
+    }
+
+    val cameraContract = remember {
+        object : ActivityResultContracts.TakePicture() {
+            override fun createIntent(context: Context, input: android.net.Uri): Intent =
+                super.createIntent(context, input).apply {
+                    clipData = android.content.ClipData.newRawUri("nutrition_photo", input)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                }
+        }
+    }
+    val camera = rememberLauncherForActivityResult(cameraContract) { success ->
+        val file = smartCameraFile(ctx, pendingCamera)
+        pendingCamera = null
+        if (success && file != null && file.length() > 0) {
+            val uri = androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".nutritionfiles", file)
+            decodePhoto(uri, file)
+        } else { file?.delete(); status = "Acquisizione annullata." }
+    }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) decodePhoto(uri)
+    }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            smartCameraDir(ctx).listFiles()?.filter {
+                it.isFile && it.name != pendingCamera && System.currentTimeMillis() - it.lastModified() > 86400000L
+            }?.forEach { it.delete() }
+        }
+    }
+    fun changeMode(value: String) { if (mode != value) { clearDraft(); mode = value } }
+    fun takePhoto() {
+        if (busy) return
+        smartCameraFile(ctx, pendingCamera)?.delete()
+        try {
+            val file = java.io.File.createTempFile("scan_", ".jpg", smartCameraDir(ctx))
+            pendingCamera = file.name
+            val uri = androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".nutritionfiles", file)
+            camera.launch(uri)
+        } catch (_: Exception) {
+            smartCameraFile(ctx, pendingCamera)?.delete(); pendingCamera = null
+            status = "Fotocamera non disponibile. Puoi scegliere una foto dalla galleria."
+        }
+    }
+    fun openGallery() { if (!busy) runCatching { gallery.launch("image/*") }.onFailure { status = "Galleria non disponibile." } }
+    fun analyze() {
+        val bitmap = photo ?: return
+        if (!config.ready()) { showSettings = true; return }
+        busy = true; status = "Analisi in corso…"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val payload = JSONObject().put("mode", mode).put("image", smartEncode(smartJpeg(bitmap, 1600, 85)))
+                    smartResult(smartRequest(config, "analyze", payload))
+                }
+                finishResult(result)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { status = e.message?.take(240) ?: "Analisi non riuscita. Riprova." }
+            finally { busy = false }
+        }
+    }
+    fun searchBarcode() {
+        if (!smartValidBarcode(barcode)) { status = "Controlla il codice a barre."; return }
+        if (!config.ready()) { showSettings = true; return }
+        busy = true; status = "Ricerca prodotto…"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    smartResult(smartRequest(config,"barcode",JSONObject().put("barcode",barcode)))
+                }
+                finishResult(result)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { status = e.message?.take(240) ?: "Ricerca non riuscita." }
+            finally { busy = false }
+        }
+    }
+    fun requestClose() { if (busy || review || photo != null) confirmClose = true else close() }
+    androidx.activity.compose.BackHandler { requestClose() }
+
+    val valid = rows.mapNotNull { it.portion(meal) }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { requestClose() }) { Icon(Icons.Default.ArrowBack, "Torna al diario", tint = Gold) }
+                Column(Modifier.weight(1f)) {
+                    Text("Smart Nutrition", color = White, fontWeight = FontWeight.Black, fontSize = 23.sp)
+                    Text(day, color = Muted, fontSize = 12.sp)
+                }
+                IconButton(enabled = !busy, onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Configura servizio", tint = Gold) }
+            }
+        }
+        if (busy || status.isNotBlank()) item {
+            ProCard(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (busy) { CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)) }
+                    Text(status, color = if (busy) Gold else White, fontSize = 13.sp)
+                }
+            }
+        }
+        if (!config.ready() && !review) item {
+            ProCard(Modifier.fillMaxWidth()) {
+                Text("Servizio IA da collegare", color = Gold, fontWeight = FontWeight.Bold)
+                Text("Puoi acquisire foto e registrare un pasto manualmente. Per l'analisi e la ricerca del codice serve il servizio HTTPS.", color = Muted, fontSize = 13.sp)
+                OutlinedButton(onClick = { showSettings = true }, modifier = Modifier.fillMaxWidth()) { Text("Configura servizio") }
+            }
+        }
+        if (!review) {
+            item {
+                ProCard(Modifier.fillMaxWidth()) {
+                    SectionHeading("Tipo di acquisizione")
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        ProChip("Piatto", mode == "food") { if (!busy) changeMode("food") }
+                        ProChip("Etichetta", mode == "label") { if (!busy) changeMode("label") }
+                        ProChip("Codice a barre", mode == "barcode_image") { if (!busy) changeMode("barcode_image") }
+                    }
+                    Text(when (mode) {
+                        "label" -> "Inquadra la tabella completa dei valori nutrizionali, ben illuminata."
+                        "barcode_image" -> "Fotografa le cifre stampate sotto il codice oppure inseriscile a mano; poi confermale."
+                        else -> "Fotografa il piatto intero. Le quantità ricavate da una foto sono soltanto stime."
+                    }, color = Muted, fontSize = 13.sp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GoldButton("Fotocamera", Icons.Default.CameraAlt, { takePhoto() }, Modifier.weight(1f), !busy)
+                        OutlinedButton(enabled = !busy, onClick = { openGallery() }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                            Icon(Icons.Default.Image, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Galleria")
+                        }
+                    }
+                }
+            }
+            photo?.let { bitmap ->
+                item {
+                    ProCard(Modifier.fillMaxWidth()) {
+                        Image(bitmap.asImageBitmap(), null, Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Fit)
+                        Text("Premendo Analizza, invierai la foto al servizio configurato e al fornitore IA. I metadati vengono rimossi.", color = Muted, fontSize = 12.sp)
+                        GoldButton(if (mode == "barcode_image") "Leggi cifre dalla foto" else "Analizza con IA",
+                            Icons.Default.Search, { analyze() }, Modifier.fillMaxWidth(), !busy)
+                    }
+                }
+            }
+            if (mode == "barcode_image") item {
+                ProCard(Modifier.fillMaxWidth()) {
+                    OutlinedTextField(barcode, { barcode = it.filter { ch -> ch in '0'..'9' }.take(14) },
+                        label = { Text("Codice a barre") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(), enabled = !busy)
+                    Text("La ricerca invia soltanto il codice a Open Food Facts attraverso il servizio. Verifica le cifre.", color = Muted, fontSize = 12.sp)
+                    GoldButton("Cerca prodotto", Icons.Default.Search, { searchBarcode() }, Modifier.fillMaxWidth(), smartValidBarcode(barcode) && !busy)
+                }
+            }
+            item {
+                OutlinedButton(enabled = !busy, onClick = {
+                    source = "manual"; title = "Pasto"; rows = emptyList(); notes = ""; review = true; status = ""
+                }, modifier = Modifier.fillMaxWidth()) { Text("Inserisci ingredienti manualmente") }
+            }
+        } else {
+            item {
+                ProCard(Modifier.fillMaxWidth()) {
+                    Text(smartSourceLabel(source), color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    photo?.let { bitmap -> Image(bitmap.asImageBitmap(), null,
+                        Modifier.fillMaxWidth().heightIn(max = 190.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Fit) }
+                    OutlinedTextField(title, { title = it.take(180) }, label = { Text("Nome del pasto / alimento") }, modifier = Modifier.fillMaxWidth())
+                    if (notes.isNotBlank()) Text(notes, color = Muted, fontSize = 12.sp)
+                    Text("Controlla gli ingredienti, i valori per 100 g/ml e il peso effettivo prima di salvare.", color = Muted, fontSize = 13.sp)
+                }
+            }
+            item { NutritionTotalCard(valid.nutritionTotal(), valid.size, if (valid.size == rows.size) "Totale calcolato" else "Totale parziale · completa i dati") }
+            item { SectionHeading("Ingredienti", rows.size.toString() + " alimenti") }
+            items(rows, key = { it.id }) { row ->
+                val portion = row.portion(meal)
+                ProCard(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { editing = row }) {
+                            Text(row.name.ifBlank { "Ingrediente" }, color = White, fontWeight = FontWeight.Bold)
+                            Text(if (portion != null) nutritionLabel(portion.amount) + " " + portion.food.unit + " · " + nutritionLabel(portion.values().kcal) + " kcal"
+                                else "Dati da completare", color = if (portion == null) Red else Muted, fontSize = 12.sp)
+                        }
+                        IconButton(onClick = { editing = row }) { Icon(Icons.Default.Edit, "Correggi ingrediente", tint = Gold) }
+                        IconButton(onClick = { rows = rows.filterNot { it.id == row.id } }) { Icon(Icons.Default.Delete, "Rimuovi ingrediente", tint = Muted) }
+                    }
+                }
+            }
+            item {
+                OutlinedButton(enabled = rows.size < 20, onClick = { editing = SmartIngredient() }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); Text("Aggiungi ingrediente")
+                }
+            }
+            item {
+                ProCard(Modifier.fillMaxWidth()) {
+                    SectionHeading("Registra in")
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        mealNames.forEach { name -> ProChip(name, meal == name) { meal = name } }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = favorite, onCheckedChange = { favorite = it })
+                        Text("Salva anche come piano riutilizzabile", color = White, fontSize = 13.sp)
+                    }
+                    GoldButton("Salva nel diario", Icons.Default.Check, {
+                        if (save(title.trim(), meal, source, valid, smartThumbnail(photo), favorite)) close()
+                    }, Modifier.fillMaxWidth(), title.isNotBlank() && rows.isNotEmpty() && valid.size == rows.size)
+                    TextButton(onClick = { confirmClose = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Annulla acquisizione") }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+    val edit = editing
+    if (edit != null) SmartIngredientDialog(edit, { editing = null }) { updated ->
+        rows = if (rows.any { it.id == updated.id }) rows.map { if (it.id == updated.id) updated else it } else rows + updated
+        editing = null
+    }
+    if (showSettings) SmartConfigDialog(config, { showSettings = false }, save = { updated ->
+        runCatching { saveSmartConfig(ctx, updated) }.onSuccess {
+            config = updated; showSettings = false; status = "Configurazione salvata. Avvia la ricerca o l'analisi."
+        }.onFailure { status = "Impossibile salvare il token in modo sicuro."; showSettings = false }
+    }, clear = {
+        ctx.getSharedPreferences("bbpro", Context.MODE_PRIVATE).edit().remove("smart_url").remove("smart_token_enc").apply()
+        config = SmartConfig(); showSettings = false
+    })
+    if (confirmClose) AlertDialog(onDismissRequest = { confirmClose = false }, title = { Text("Uscire dall'acquisizione?") },
+        text = { Text("La foto e le modifiche non salvate verranno scartate. Il diario già registrato resterà invariato.") },
+        confirmButton = { TextButton(onClick = { confirmClose = false; close() }) { Text("Esci") } },
+        dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("Continua") } })
+}
+
+@Composable
+private fun SmartScanCard(record: NutritionScanRecord, portions: List<NutritionPortion>) {
+    if (portions.isEmpty()) return
+    val thumb = remember(record.thumbnail) {
+        runCatching {
+            if (record.thumbnail.isBlank()) null else {
+                val bytes = smartDecode(record.thumbnail)
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                if (opts.outWidth !in 1..240 || opts.outHeight !in 1..240) null
+                else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+        }.getOrNull()
+    }
+    ProCard(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (thumb != null) {
+                Image(thumb, null, Modifier.size(66.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
+                Spacer(Modifier.width(10.dp))
+            } else { IconTile(Icons.Default.RestaurantMenu); Spacer(Modifier.width(10.dp)) }
+            Column(Modifier.weight(1f)) {
+                Text(record.title, color = White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(record.meal + " · " + smartSourceLabel(record.source), color = Muted, fontSize = 11.sp)
+                val total = portions.nutritionTotal()
+                Text(nutritionLabel(total.kcal) + " kcal", color = Gold, fontWeight = FontWeight.Bold)
+            }
+        }
+        val total = portions.nutritionTotal()
+        Text("P " + nutritionLabel(total.protein) + " g · C " + nutritionLabel(total.carbs) + " g · G " +
+            nutritionLabel(total.fat) + " g", fontSize = 12.sp, color = Muted)
+        Text("Modifica le singole quantità nella sezione " + record.meal + ".", color = Muted, fontSize = 11.sp)
     }
 }
