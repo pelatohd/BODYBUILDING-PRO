@@ -82,7 +82,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 2.0 — Allenamento e alimentazione offline.
+// BODYBUILDING PRO 2.1 — Archivio esercizi ampliato; allenamento e alimentazione offline.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -631,7 +631,10 @@ private fun ExerciseThumbnail(exercise: Exercise, modifier: Modifier = Modifier.
     val context = LocalContext.current
     val foundTile = exerciseTiles[exercise.name.trim().lowercase(Locale.ITALY)]
     if (foundTile == null) {
-        MusclePicture(inferMuscle(exercise.name, exercise.muscle).tile, modifier)
+        val catalogTile = catalogCandidates.firstOrNull {
+            normalizedName(it.name) == normalizedName(exercise.name) && it.group == exercise.muscle
+        }?.tile
+        MusclePicture(catalogTile ?: inferMuscle(exercise.name, exercise.muscle).tile, modifier)
         return
     }
     val index = foundTile
@@ -752,7 +755,8 @@ private fun ExerciseScreen(exercises: List<Exercise>, routine: List<Exercise>, s
         item {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 muscleGroups.forEach { muscle ->
-                    ProChip(muscle, selectedMuscle == muscle) { onMuscleChange(muscle) }
+                    val count = if (muscle == "Tutti") exercises.size else exercises.count { it.muscle == muscle }
+                    ProChip("$muscle ($count)", selectedMuscle == muscle) { onMuscleChange(muscle) }
                 }
             }
         }
@@ -1762,10 +1766,167 @@ private fun fromBasic(ex: Exercise): WorkoutExercise {
     return WorkoutExercise(name = ex.name, group = focus.group, focus = focus.label, tile = focus.tile,
         target = ex.reps, sets = List(ex.sets.coerceIn(1, 100)) { WorkoutSet() })
 }
-private fun baseCatalog(): List<WorkoutExercise> =
+private fun originalBaseCatalog(): List<WorkoutExercise> =
     (decodeExercises(DEFAULT_ROUTINE) + Exercise("Alzate laterali", "Spalle", "🏋️", 3, "12")).map(::fromBasic)
 private fun normalizedName(value: String) = value.trim().lowercase(Locale.ITALY)
 private fun List<WorkoutExercise>.uniqueNames() = distinctBy { normalizedName(it.name) }
+
+// Version 2.1 — additive catalog expansion. No existing exercise, ID, video,
+// weight, set, plan or history record is rewritten by the expansion.
+private const val CATALOG_TARGET_PER_GROUP = 6
+private val catalogTrainingGroups = listOf("Petto", "Schiena", "Spalle", "Gambe", "Bicipiti", "Tricipiti", "Addominali")
+
+private data class CatalogCandidate(
+    val name: String, val group: String, val focus: String, val tile: Int,
+    val equipment: String, val aliases: List<String> = emptyList()
+) {
+    fun exercise() = WorkoutExercise(
+        name = name, group = group, focus = focus, tile = tile,
+        note = "Attrezzatura: $equipment.", video = ""
+    )
+}
+
+// Match known variants of names without altering the app-wide history keys.
+// Punctuation, accents, case and leading numbers do not distinguish a movement.
+private fun catalogNameKey(value: String): String =
+    java.text.Normalizer.normalize(value.lowercase(Locale.ITALY), java.text.Normalizer.Form.NFD)
+        .replace(Regex("""\p{M}+"""), "")
+        .replace(Regex("""^\s*\d+\s*[.)\-:]\s*"""), "")
+        .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
+        .trim()
+
+private fun CatalogCandidate.matches(existing: WorkoutExercise): Boolean {
+    val key = catalogNameKey(existing.name)
+    if (key == catalogNameKey(name)) return true
+    if (existing.group != group) return false
+    val padded = " $key "
+    return (listOf(name) + aliases).any { alias ->
+        val term = catalogNameKey(alias)
+        term.isNotBlank() && padded.contains(" $term ")
+    }
+}
+
+private val catalogCandidates = listOf(
+    CatalogCandidate("Panca inclinata con manubri", "Petto", "Pettorali (fasci clavicolari)", 0, "panca inclinabile e manubri",
+        listOf("spinte panca inclinata", "panca inclinata", "incline dumbbell press")),
+    CatalogCandidate("Chest press alla macchina", "Petto", "Pettorali", 0, "chest press",
+        listOf("chest press", "machine chest press")),
+    CatalogCandidate("Croci ai cavi", "Petto", "Pettorali", 0, "cavi incrociati",
+        listOf("croci ai cavi", "cable fly", "cable crossover")),
+    CatalogCandidate("Piegamenti sulle braccia", "Petto", "Pettorali", 0, "corpo libero",
+        listOf("push up", "pushup", "piegamenti sulle braccia", "flessioni")),
+    CatalogCandidate("Pec deck", "Petto", "Pettorali", 0, "macchina pec deck",
+        listOf("pec deck", "butterfly", "contractor")),
+    CatalogCandidate("Distensioni su panca piana con manubri", "Petto", "Pettorali", 0, "panca piana e manubri",
+        listOf("panca piana manubri", "spinte panca piana", "flat dumbbell press")),
+    CatalogCandidate("Panca declinata", "Petto", "Pettorali (fasci sternocostali)", 0, "panca declinata e bilanciere",
+        listOf("panca declinata", "decline bench press")),
+    CatalogCandidate("Pulley basso", "Schiena", "Dorso", 1, "cavo basso e maniglia",
+        listOf("pulley", "seated cable row")),
+    CatalogCandidate("Trazioni alla sbarra", "Schiena", "Dorso", 1, "sbarra per trazioni",
+        listOf("trazioni", "pull up", "pullup", "chin up")),
+    CatalogCandidate("Rematore con manubrio a un braccio", "Schiena", "Dorso", 1, "manubrio e panca",
+        listOf("rematore con manubrio", "rematore manubrio", "one arm dumbbell row")),
+    CatalogCandidate("Pulldown a braccia tese", "Schiena", "Gran dorsale", 1, "cavo alto e barra",
+        listOf("pulldown a braccia tese", "straight arm pulldown", "pullover ai cavi", "pullover al cavo")),
+    CatalogCandidate("Rematore con supporto al petto", "Schiena", "Dorso", 1, "macchina con supporto toracico",
+        listOf("supporto al petto", "chest supported", "chest-supported row")),
+    CatalogCandidate("Rematore T-bar", "Schiena", "Dorso", 1, "attrezzo T-bar",
+        listOf("t bar", "t-bar", "landmine row")),
+    CatalogCandidate("Lat machine presa neutra", "Schiena", "Gran dorsale", 1, "lat machine e presa neutra",
+        listOf("lat machine presa neutra", "neutra stretta", "neutral grip pulldown")),
+    CatalogCandidate("Alzate frontali con manubri", "Spalle", "Deltoidi anteriori", 2, "manubri",
+        listOf("alzate frontali", "front raise")),
+    CatalogCandidate("Reverse pec deck", "Spalle", "Deltoidi posteriori", 3, "macchina pec deck inversa",
+        listOf("reverse pec", "alzate a 90", "reverse fly", "rear delt fly")),
+    CatalogCandidate("Face pull ai cavi", "Spalle", "Deltoidi posteriori", 3, "cavo e corda",
+        listOf("face pull", "facepull")),
+    CatalogCandidate("Arnold press", "Spalle", "Deltoidi", 2, "manubri",
+        listOf("arnold press")),
+    CatalogCandidate("Tirate al mento ai cavi", "Spalle", "Deltoidi e trapezio", 2, "cavo basso e barra",
+        listOf("tirate al mento", "upright row")),
+    CatalogCandidate("Alzate laterali alla macchina", "Spalle", "Deltoidi laterali", 2, "macchina per alzate laterali",
+        listOf("alzate laterali alla macchina", "alzate laterali ai cavi o alla macchina", "machine lateral raise")),
+    CatalogCandidate("Leg extension", "Gambe", "Quadricipiti", 6, "macchina leg extension",
+        listOf("leg extension")),
+    CatalogCandidate("Leg curl", "Gambe", "Femorali", 7, "macchina leg curl",
+        listOf("leg curl", "hamstring curl")),
+    CatalogCandidate("Stacchi rumeni", "Gambe", "Femorali", 7, "manubri o bilanciere",
+        listOf("stacchi rumeni", "romanian deadlift", "rdl")),
+    CatalogCandidate("Calf raise", "Gambe", "Polpacci", 8, "macchina per polpacci",
+        listOf("calf raise", "calf", "polpacci")),
+    CatalogCandidate("Hip thrust", "Gambe", "Glutei", 10, "panca e bilanciere o macchina",
+        listOf("hip thrust", "hipthrust")),
+    CatalogCandidate("Affondi bulgari", "Gambe", "Quadricipiti e glutei", 6, "panca e manubri",
+        listOf("affondi bulgari", "bulgarian split squat")),
+    CatalogCandidate("Abduzioni alla macchina", "Gambe", "Glutei (abduttori)", 10, "macchina abduttori",
+        listOf("abduzioni", "hip abduction", "abductor")),
+    CatalogCandidate("Curl manubri alternati", "Bicipiti", "Bicipiti", 4, "manubri",
+        listOf("curl manubri alternati", "alternating dumbbell curl")),
+    CatalogCandidate("Hammer curl", "Bicipiti", "Bicipiti e brachiale", 4, "manubri",
+        listOf("hammer curl", "presa a martello", "curl a martello")),
+    CatalogCandidate("Curl su panca inclinata", "Bicipiti", "Bicipiti", 4, "panca inclinabile e manubri",
+        listOf("curl manubri su panca inclinata", "curl su panca inclinata", "incline curl", "incline dumbbell curl")),
+    CatalogCandidate("Curl alla panca Scott", "Bicipiti", "Bicipiti", 4, "panca Scott e bilanciere EZ",
+        listOf("panca scott", "preacher curl")),
+    CatalogCandidate("Curl ai cavi in piedi", "Bicipiti", "Bicipiti", 4, "cavo basso e barra",
+        listOf("curl ai cavi", "curl al cavo", "curl cavi", "cavo basso con barra", "cable curl")),
+    CatalogCandidate("Curl concentrato", "Bicipiti", "Bicipiti", 4, "manubrio",
+        listOf("curl concentrato", "concentration curl")),
+    CatalogCandidate("Spider curl", "Bicipiti", "Bicipiti", 4, "panca inclinabile e manubri",
+        listOf("spider curl")),
+    CatalogCandidate("Curl Zottman", "Bicipiti", "Bicipiti e avambracci", 4, "manubri",
+        listOf("zottman curl", "curl zottman")),
+    CatalogCandidate("French press con bilanciere EZ", "Tricipiti", "Tricipiti", 5, "panca e bilanciere EZ",
+        listOf("french press", "skull crusher")),
+    CatalogCandidate("Estensioni sopra testa ai cavi", "Tricipiti", "Tricipiti", 5, "cavo e corda",
+        listOf("estensioni sopra testa", "estensioni sopra la testa", "overhead triceps extension")),
+    CatalogCandidate("Dip alle parallele (tricipiti)", "Tricipiti", "Tricipiti", 5, "parallele",
+        listOf("dip alle parallele", "triceps dips", "dips")),
+    CatalogCandidate("Panca presa stretta (tricipiti)", "Tricipiti", "Tricipiti", 5, "panca piana e bilanciere",
+        listOf("panca presa stretta", "close grip bench press")),
+    CatalogCandidate("Kickback tricipiti con manubri", "Tricipiti", "Tricipiti", 5, "manubri",
+        listOf("kickback", "triceps kickback")),
+    CatalogCandidate("Estensioni tricipiti unilaterali al cavo", "Tricipiti", "Tricipiti", 5, "cavo e maniglia",
+        listOf("estensioni tricipiti unilaterali", "single arm triceps extension")),
+    CatalogCandidate("Pushdown tricipiti presa inversa", "Tricipiti", "Tricipiti", 5, "cavo alto e barra",
+        listOf("pushdown tricipiti presa inversa", "pushdown presa inversa", "reverse grip pushdown")),
+    CatalogCandidate("Crunch inverso", "Addominali", "Addominali", 9, "tappetino",
+        listOf("crunch inverso", "reverse crunch")),
+    CatalogCandidate("Sollevamento ginocchia alla sbarra", "Addominali", "Addominali", 9, "sbarra o stazione addominali",
+        listOf("sollevamento ginocchia", "hanging knee raise", "knee raise")),
+    CatalogCandidate("Dead bug", "Addominali", "Addominali (stabilità del tronco)", 9, "tappetino",
+        listOf("dead bug", "deadbug")),
+    CatalogCandidate("Russian twist", "Addominali", "Addominali obliqui", 9, "tappetino",
+        listOf("russian twist", "torsioni russe")),
+    CatalogCandidate("Crunch alla macchina", "Addominali", "Addominali", 9, "macchina per crunch",
+        listOf("crunch machine", "crunch alla macchina", "abdominal crunch machine")),
+    CatalogCandidate("Crunch ai cavi", "Addominali", "Addominali", 9, "cavo alto e corda",
+        listOf("crunch ai cavi", "cable crunch")),
+    CatalogCandidate("Ab wheel rollout", "Addominali", "Addominali (stabilità del tronco)", 9, "ruota addominale",
+        listOf("ab wheel", "ruota addominale", "ab rollout"))
+)
+
+// Fill only gaps in each of the seven training groups. Existing lists that
+// already contain six or more entries remain unchanged; Braccia/Altro remain
+// available for supersets and custom exercises. Keep the original objects and
+// ordering, and append only empty templates (never to an active workout).
+private fun completeCatalog(existing: List<WorkoutExercise>): List<WorkoutExercise> {
+    val result = existing.toMutableList()
+    for (group in catalogTrainingGroups) {
+        var count = result.filter { it.group == group }
+            .distinctBy { catalogNameKey(it.name) }.size
+        for (candidate in catalogCandidates) {
+            if (count >= CATALOG_TARGET_PER_GROUP || result.size >= 4000) break
+            if (candidate.group != group || result.any { candidate.matches(it) }) continue
+            result.add(candidate.exercise())
+            count++
+        }
+    }
+    return result
+}
+
+private fun baseCatalog(): List<WorkoutExercise> = completeCatalog(originalBaseCatalog())
 
 private fun WorkbookJsonArray(items: Iterable<JSONObject>): JSONArray = JSONArray().also { a -> items.forEach { a.put(it) } }
 private fun WorkoutSet.json() = JSONObject().put("reps", reps).put("weight", weight).put("done", done).put("logged", logged)
@@ -1980,7 +2141,7 @@ private class WorkoutStore(context: Context) {
                 val plans = root.getJSONArray("workouts").objects(500).map { decodeWorkoutPlan(it, true) }
                 require(plans.isNotEmpty())
                 val catalog = root.getJSONArray("catalog").objects(4000).map { decodeWorkoutExercise(it, true) }
-                return WorkoutData(plans, root.stringValue("active", plans.first().id), catalog,
+                return WorkoutData(plans, root.stringValue("active", plans.first().id), completeCatalog(catalog),
                     decodeHistoryEntries(root.getJSONArray("historyEntries")),
                     decodeCompletedWorkouts(root), decodeWorkoutClock(root, portable = false), root.optBoolean("autoRest", false), readNutrition(root))
             } catch (_: Exception) {
@@ -1992,7 +2153,7 @@ private class WorkoutStore(context: Context) {
         val plan = WorkoutPlan(name = prefs.getString("routine_name", "Scheda A - Upper Body") ?: "Scheda A - Upper Body",
             exercises = legacyRoutine)
         val legacyCatalog = decodeExercises(prefs.getString("exercise_catalog", "") ?: "").map(::fromBasic)
-        return WorkoutData(listOf(plan), plan.id, (baseCatalog() + legacyCatalog + legacyRoutine.map { it.template() }).uniqueNames(),
+        return WorkoutData(listOf(plan), plan.id, completeCatalog((legacyCatalog + legacyRoutine.map { it.template() } + originalBaseCatalog()).uniqueNames()),
             decodeLogs(prefs.getString("logs", "") ?: ""))
     }
     private fun save(next: WorkoutData) {
@@ -2130,7 +2291,7 @@ private class WorkoutStore(context: Context) {
         require(completed.size <= 20000) { "Troppe sessioni salvate" }
         // Adding a backup keeps the current running/paused session and settings.
         save(data.copy(plans = data.plans + added, active = added.first().id,
-            catalog = (templates + data.catalog).uniqueNames(), history = history, completedWorkouts = completed,
+            catalog = completeCatalog((templates + data.catalog).uniqueNames()), history = history, completedWorkouts = completed,
             nutrition = mergeNutrition(data.nutrition, preview.nutrition)))
     }
     fun editNutrition(next: NutritionData) {
@@ -2144,7 +2305,7 @@ private class WorkoutStore(context: Context) {
     }
     fun restore(backup: WorkoutData) {
         val activeId = backup.active.takeIf { id -> backup.plans.any { it.id == id } } ?: backup.plans.first().id
-        val next = backup.copy(active = activeId, workoutClock = backup.workoutClock?.copy(
+        val next = backup.copy(active = activeId, catalog = completeCatalog(backup.catalog), workoutClock = backup.workoutClock?.copy(
             runningSinceWall = 0L, runningSinceElapsed = 0L, runningBootCount = -1))
         val ok = prefs.edit().remove("routines").remove("routine_name").remove("logs")
             .remove("exercise_catalog").remove("workout_data_v13_recovery").putString(key, next.json().toString()).commit()
