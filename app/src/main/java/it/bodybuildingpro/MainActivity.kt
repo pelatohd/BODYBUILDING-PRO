@@ -83,7 +83,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// BODYBUILDING PRO 2.2 — Smart Nutrition; archivio, allenamento e diario offline.
+// BODYBUILDING PRO 2.3 — Smart Nutrition, modifica e cancellazione dei pasti; archivio, allenamento e diario offline.
 // Workout data are migrated on-device from previous versions; no personal sample data are embedded.
 private val Black = Color(0xFF0D0F10)
 private val Panel = Color(0xFF191C1F)
@@ -1695,6 +1695,56 @@ private fun compactScans(records: List<NutritionScanRecord>, diary: List<Nutriti
 private fun List<NutritionPortion>.nutritionTotal(): NutritionValues =
     fold(NutritionValues()) { total, portion -> total + portion.values() }
 
+// Scan cards are metadata over diary portions, never a second set of calories.
+// Resolve the original IDs against the current day. Preserve unrelated entries
+// and snapshots of previously saved plans, even when imported scan groups overlap.
+private fun NutritionData.scanPortions(record: NutritionScanRecord): List<NutritionPortion> {
+    val byId = diary.filter { it.day == record.day }.associateBy { it.portion.id }
+    return record.portionIds.distinct().mapNotNull { byId[it]?.portion }
+}
+
+private fun NutritionData.exclusiveScanIds(record: NutritionScanRecord): Set<String> {
+    val shared = scans.filter { it.id != record.id && it.day == record.day }
+        .flatMap { it.portionIds }.toSet()
+    return record.portionIds.toSet() - shared
+}
+
+private fun NutritionData.deleteScan(record: NutritionScanRecord): NutritionData {
+    val original = scans.first { it.id == record.id && it.day == record.day }
+    val owned = exclusiveScanIds(original)
+    return copy(diary = diary.filterNot { it.day == original.day && it.portion.id in owned },
+        scans = scans.filterNot { it.id == original.id })
+}
+
+private fun NutritionData.replaceScan(record: NutritionScanRecord, title: String, meal: String,
+    portions: List<NutritionPortion>): NutritionData {
+    require(title.isNotBlank() && meal in mealNames && portions.size in 1..20)
+    val original = scans.first { it.id == record.id && it.day == record.day }
+    val owned = exclusiveScanIds(original)
+    val retained = diary.filterNot { it.day == original.day && it.portion.id in owned }
+    val occupied = retained.map { it.portion.id }.toMutableSet()
+    val updated = portions.map { portion ->
+        var id = portion.id
+        while (!occupied.add(id)) id = newId()
+        portion.copy(id = id, meal = meal)
+    }
+    val nextRecord = original.copy(title = title.trim(), meal = meal, portionIds = updated.map { it.id })
+    return copy(diary = retained + updated.map { NutritionDiaryEntry(original.day, it) },
+        scans = scans.map { if (it.id == original.id) nextRecord else it })
+}
+
+// Approximate energy consistency check, not a nutritional correction.
+// Use a tolerance of 20 kcal or 15%, whichever is larger; fibre, alcohol,
+// polyols and label rounding can legitimately cause differences.
+private fun nutritionMacroEnergy(values: NutritionValues): Double =
+    4.0 * values.protein + 4.0 * values.carbs + 9.0 * values.fat
+
+private fun nutritionEnergyMismatch(values: NutritionValues): Boolean {
+    val estimated = nutritionMacroEnergy(values)
+    val tolerance = maxOf(20.0, 0.15 * maxOf(values.kcal, estimated))
+    return kotlin.math.abs(values.kcal - estimated) > tolerance
+}
+
 private fun NutritionValues.json() = JSONObject().put("kcal", kcal).put("protein", protein)
     .put("carbs", carbs).put("fat", fat)
 private fun NutritionFood.json() = JSONObject().put("id", id).put("name", name)
@@ -3052,6 +3102,20 @@ private fun NutritionTotalCard(values: NutritionValues, count: Int, heading: Str
 }
 
 @Composable
+private fun NutritionConsistencyWarning(values: NutritionValues) {
+    if (!nutritionEnergyMismatch(values)) return
+    Surface(color = PanelLight, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, GoldDark)) {
+        Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Verifica i valori nutrizionali", color = Gold, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("Energia indicata: " + nutritionLabel(values.kcal) + " kcal · dai macro: circa " +
+                nutritionLabel(nutritionMacroEnergy(values)) + " kcal.", color = White, fontSize = 12.sp)
+            Text("La differenza può dipendere da fibre, altri componenti o arrotondamenti. Puoi mantenere i valori originali.",
+                color = Muted, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
 private fun NutritionMacro(label: String, value: Double, count: Int, tint: Color, modifier: Modifier) {
     Column(modifier.clip(RoundedCornerShape(12.dp)).background(PanelLight).padding(9.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -3087,6 +3151,7 @@ private fun NutritionFoodEditor(food: NutritionFood?, dismiss: () -> Unit, save:
                 NutritionNumberField(protein, { protein = it }, "Proteine (g)")
                 NutritionNumberField(carbs, { carbs = it }, "Carboidrati (g)")
                 NutritionNumberField(fat, { fat = it }, "Grassi (g)")
+                if (k != null && p != null && c != null && f != null) NutritionConsistencyWarning(NutritionValues(k, p, c, f))
                 if (food != null) Text("Lo storico e i modelli già salvati conservano i valori originali.", color = Muted, fontSize = 11.sp)
             }
         },
@@ -3248,6 +3313,8 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
     var page by rememberSaveable { mutableStateOf(0) }
     var smartOpen by rememberSaveable { mutableStateOf(false) }
     var smartDay by rememberSaveable { mutableStateOf(today.toString()) }
+    var smartEditId by rememberSaveable { mutableStateOf<String?>(null) }
+    var scanToDelete by remember { mutableStateOf<NutritionScanRecord?>(null) }
     var search by remember { mutableStateOf("") }
     var selectedPlanId by remember { mutableStateOf<String?>(null) }
     val selectedPlan = data.plans.firstOrNull { it.id == selectedPlanId }
@@ -3271,7 +3338,7 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
     val dateFormat = java.time.format.DateTimeFormatter.ofPattern("EEE d MMMM yyyy", Locale.ITALY)
     androidx.activity.compose.BackHandler {
         when {
-            smartOpen -> smartOpen = false
+            smartOpen -> { smartOpen = false; smartEditId = null }
             page == 2 && selectedPlanId != null -> selectedPlanId = null
             page != 0 -> page = 0
             else -> onBack()
@@ -3306,19 +3373,31 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
         }
 
     if (smartOpen) {
-        SmartNutritionScreen(day = smartDay, close = { smartOpen = false; page = 0 }) { title, meal, source, portions, thumbnail, favorite ->
+        val existing = data.scans.firstOrNull { it.id == smartEditId && it.day == smartDay }
+        if (smartEditId != null && existing == null) {
+            LaunchedEffect(smartEditId) {
+                smartOpen = false; smartEditId = null; page = 0
+                Toast.makeText(ctx, "Pasto non più disponibile", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        SmartNutritionScreen(day = smartDay, close = { smartOpen = false; smartEditId = null; page = 0 },
+            existing = existing, existingPortions = existing?.let { data.scanPortions(it) }.orEmpty()) { title, meal, source, portions, thumbnail, favorite ->
             val saved = commit { current ->
-                val scan = NutritionScanRecord(day = smartDay, meal = meal, title = title, source = source,
-                    portionIds = portions.map { it.id }, thumbnail = thumbnail)
-                val entries = portions.map { NutritionDiaryEntry(smartDay, it) }
-                val nextPlans = if (favorite) current.plans + NutritionPlan(name = title,
-                    notes = smartSourceLabel(source), portions = portions.map { it.copy(id = newId()) }) else current.plans
-                current.copy(diary = current.diary + entries, plans = nextPlans,
-                    scans = current.scans + scan)
+                if (existing != null) {
+                    current.replaceScan(existing, title, meal, portions)
+                } else {
+                    val scan = NutritionScanRecord(day = smartDay, meal = meal, title = title, source = source,
+                        portionIds = portions.map { it.id }, thumbnail = thumbnail)
+                    val entries = portions.map { NutritionDiaryEntry(smartDay, it) }
+                    val nextPlans = if (favorite) current.plans + NutritionPlan(name = title,
+                        notes = smartSourceLabel(source), portions = portions.map { it.copy(id = newId()) }) else current.plans
+                    current.copy(diary = current.diary + entries, plans = nextPlans, scans = current.scans + scan)
+                }
             }
             if (saved) {
                 dayIso = smartDay
-                Toast.makeText(ctx, "Pasto salvato nel diario", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, if (existing == null) "Pasto salvato nel diario" else "Pasto aggiornato", Toast.LENGTH_SHORT).show()
             }
             saved
         }
@@ -3367,13 +3446,15 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
                                 Text("Foto, etichetta o codice a barre", color = Muted, fontSize = 12.sp)
                             }
                         }
-                        GoldButton("Registra pasto", Icons.Default.Add, { smartDay = day.toString(); smartOpen = true }, Modifier.fillMaxWidth())
+                        GoldButton("Registra pasto", Icons.Default.Add, { smartDay = day.toString(); smartEditId = null; smartOpen = true }, Modifier.fillMaxWidth())
                     }
                 }
                 val scanCards = data.scans.filter { it.day == day.toString() }
                 if (scanCards.isNotEmpty()) item { SectionHeading("Pasti acquisiti") }
                 items(scanCards, key = { "scan-" + it.id }) { record ->
-                    SmartScanCard(record, diaryPortions.filter { it.id in record.portionIds })
+                    SmartScanCard(record, data.scanPortions(record),
+                        edit = { smartDay = record.day; smartEditId = record.id; smartOpen = true },
+                        remove = { scanToDelete = record })
                 }
                 item {
                     OutlinedButton(onClick = { page = 2 }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
@@ -3508,6 +3589,17 @@ private fun NutritionScreen(store: WorkoutStore, onBack: () -> Unit) {
         item { Spacer(Modifier.height(8.dp)) }
     }
 
+    scanToDelete?.let { record ->
+        AlertDialog(onDismissRequest = { scanToDelete = null }, title = { Text("Eliminare il pasto?") },
+            text = { Text("Verranno rimossi «" + record.title + "» e i relativi ingredienti dal diario. I totali saranno aggiornati. Gli altri pasti e i piani salvati resteranno invariati.") },
+            confirmButton = { TextButton(onClick = {
+                if (commit { it.deleteScan(record) }) {
+                    scanToDelete = null
+                    Toast.makeText(ctx, "Pasto eliminato", Toast.LENGTH_SHORT).show()
+                }
+            }) { Text("Elimina", color = Red) } },
+            dismissButton = { TextButton(onClick = { scanToDelete = null }) { Text("Annulla") } })
+    }
     picker?.let { destination -> NutritionFoodPicker(data.foods, destination.meal,
         dismiss = { picker = null },
         onNewFood = { resumePicker = destination; picker = null; foodToEdit = null; showFoodEditor = true },
@@ -4175,8 +4267,14 @@ private data class SmartIngredient(
             amount = quantity)
     }
 }
+private fun NutritionPortion.toSmartIngredient() = SmartIngredient(
+    id = id, name = food.name, unit = food.unit, amount = editableNumber(amount),
+    kcal = editableNumber(food.per100.kcal), protein = editableNumber(food.per100.protein),
+    carbs = editableNumber(food.per100.carbs), fat = editableNumber(food.per100.fat)
+)
+
 private data class SmartResult(val title: String, val source: String, val notes: String, val barcode: String,
-    val ingredients: List<SmartIngredient>)
+    val ingredients: List<SmartIngredient>, val servingAmount: Double? = null)
 private fun smartResult(o: JSONObject): SmartResult {
     val ingredients = o.getJSONArray("ingredients").objects(20).map { row ->
         fun num(key: String, max: Double): String = row.optDouble(key, Double.NaN)
@@ -4187,7 +4285,8 @@ private fun smartResult(o: JSONObject): SmartResult {
     }
     val source = o.optString("source").takeIf { it in listOf("ai", "label", "off", "barcode_image") } ?: "ai"
     return SmartResult(o.optString("title").take(180), source, o.optString("notes").take(1000),
-        o.optString("barcode").filter { it in '0'..'9' }.take(14), ingredients)
+        o.optString("barcode").filter { it in '0'..'9' }.take(14), ingredients,
+        o.optDouble("servingAmount", Double.NaN).takeIf { it.isFinite() && it in 0.001..10000.0 })
 }
 private fun smartValidBarcode(code: String): Boolean {
     if (code.length !in listOf(8, 12, 13, 14) || code.any { it !in '0'..'9' }) return false
@@ -4219,6 +4318,13 @@ private fun SmartConfigDialog(config: SmartConfig, dismiss: () -> Unit, save: (S
 @Composable
 private fun SmartIngredientDialog(item: SmartIngredient, close: () -> Unit, save: (SmartIngredient) -> Unit) {
     var row by remember(item.id) { mutableStateOf(item) }
+    var energyForPortion by remember(item.id) { mutableStateOf(false) }
+    var portionEnergy by remember(item.id) { mutableStateOf("") }
+    val quantity = nutritionNumber(row.amount)?.takeIf { it >= 0.001 }
+    val enteredEnergy = nutritionNumber(portionEnergy, 100000.0)
+    val effective = if (energyForPortion) row.copy(kcal =
+        if (enteredEnergy != null && quantity != null) editableNumber(enteredEnergy * 100.0 / quantity) else "") else row
+    val portion = effective.portion("Altro")
     AlertDialog(onDismissRequest = close, title = { Text(if (item.name.isBlank()) "Nuovo ingrediente" else "Correggi ingrediente") },
         text = {
             Column(Modifier.heightIn(max = 470.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4227,18 +4333,80 @@ private fun SmartIngredientDialog(item: SmartIngredient, close: () -> Unit, save
                     listOf("g", "ml").forEach { unit -> ProChip(unit, row.unit == unit) { row = row.copy(unit = unit) } }
                 }
                 NutritionNumberField(row.amount, { row = row.copy(amount = it) }, "Quantità (" + row.unit + ")")
-                Text("VALORI PER 100 " + row.unit, color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                NutritionNumberField(row.kcal, { row = row.copy(kcal = it) }, "Energia (kcal)")
-                NutritionNumberField(row.protein, { row = row.copy(protein = it) }, "Proteine (g)")
-                NutritionNumberField(row.carbs, { row = row.copy(carbs = it) }, "Carboidrati (g)")
-                NutritionNumberField(row.fat, { row = row.copy(fat = it) }, "Grassi (g)")
-                val portion = row.portion("Altro")
-                if (portion == null) Text("Completa i dati mancanti. Usa 0 solo quando sai che il valore è zero.", color = Muted, fontSize = 12.sp)
-                else Text("Totale porzione: " + nutritionLabel(portion.values().kcal) + " kcal", color = Gold, fontWeight = FontWeight.Bold)
+                Text("VALORI NUTRIZIONALI", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = energyForPortion, onCheckedChange = { usePortion ->
+                        if (usePortion) {
+                            portionEnergy = if (quantity != null) nutritionNumber(row.kcal, 1000.0)
+                                ?.let { editableNumber(it * quantity / 100.0) }.orEmpty() else ""
+                        } else row = effective
+                        energyForPortion = usePortion
+                    })
+                    Text("Modifica le kcal della porzione", color = White, fontSize = 12.sp)
+                }
+                if (energyForPortion) {
+                    NutritionNumberField(portionEnergy, { portionEnergy = it }, "Calorie della porzione (kcal)")
+                    Text("Energia equivalente: " + (nutritionNumber(effective.kcal, 1000.0)?.let(::nutritionLabel) ?: "—") +
+                        " kcal / 100 " + row.unit, color = Muted, fontSize = 11.sp)
+                } else NutritionNumberField(row.kcal, { row = row.copy(kcal = it) }, "Energia per 100 " + row.unit + " (kcal)")
+                NutritionNumberField(row.protein, { row = row.copy(protein = it) }, "Proteine (g / 100 " + row.unit + ")")
+                NutritionNumberField(row.carbs, { row = row.copy(carbs = it) }, "Carboidrati (g / 100 " + row.unit + ")")
+                NutritionNumberField(row.fat, { row = row.copy(fat = it) }, "Grassi (g / 100 " + row.unit + ")")
+                if (portion == null) Text("Controlla i dati mancanti o non validi. Usa 0 solo quando sai che il valore è zero.", color = Muted, fontSize = 12.sp)
+                else {
+                    Text("Totale porzione: " + nutritionLabel(portion.values().kcal) + " kcal", color = Gold, fontWeight = FontWeight.Bold)
+                    NutritionConsistencyWarning(portion.values())
+                }
             }
-        }, confirmButton = { TextButton(enabled = row.portion("Altro") != null, onClick = { save(row) }) { Text("Conferma") } },
+        }, confirmButton = { TextButton(enabled = portion != null, onClick = { save(effective) }) { Text("Conferma") } },
         dismissButton = { TextButton(onClick = close) { Text("Annulla") } })
 }
+// A packaged product has known reference values even before consumption is
+// specified. Display each independently; a missing macro must not blank the others.
+@Composable
+private fun SmartProductReference(row: SmartIngredient, servingAmount: Double?,
+    changeAmount: (String) -> Unit, edit: () -> Unit, readLabel: (() -> Unit)?) {
+    fun reference(raw: String, max: Double, suffix: String): String =
+        nutritionNumber(raw, max)?.let { nutritionLabel(it) + suffix } ?: "—"
+    val complete = nutritionNumber(row.kcal, 1000.0) != null &&
+        nutritionNumber(row.protein, 100.0) != null && nutritionNumber(row.carbs, 100.0) != null &&
+        nutritionNumber(row.fat, 100.0) != null
+    ProCard(Modifier.fillMaxWidth()) {
+        SectionHeading("Valori per 100 " + row.unit)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(reference(row.kcal, 1000.0, " kcal"), color = Gold, fontSize = 26.sp,
+                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(onClick = edit) { Icon(Icons.Default.Edit, "Correggi valori nutrizionali", tint = Gold) }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(Triple("Proteine", row.protein, proteinColor), Triple("Carboidrati", row.carbs, carbsColor),
+                Triple("Grassi", row.fat, fatColor)).forEach { (label, raw, tint) ->
+                Column(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(PanelLight).padding(8.dp)) {
+                    Text(reference(raw, 100.0, " g"), color = tint, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(label, color = Muted, fontSize = 10.sp)
+                }
+            }
+        }
+        if (!complete) {
+            Text("Alcuni valori mancano o non sono leggibili. Correggili dall'etichetta; non vengono sostituiti con zero.",
+                color = Gold, fontSize = 12.sp)
+            if (readLabel != null) OutlinedButton(onClick = readLabel, modifier = Modifier.fillMaxWidth()) { Text("Leggi la tabella nutrizionale") }
+        }
+        SectionHeading("Quanto ne hai consumato?")
+        NutritionNumberField(row.amount, changeAmount, "Quantità (" + row.unit + ")")
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = { changeAmount("100") }) { Text("100 " + row.unit) }
+            if (servingAmount != null && servingAmount != 100.0)
+                OutlinedButton(onClick = { changeAmount(editableNumber(servingAmount)) }) {
+                    Text("1 porzione · " + nutritionLabel(servingAmount) + " " + row.unit)
+                }
+        }
+        Text(if (nutritionNumber(row.amount)?.let { it >= 0.001 } == true)
+            "Il totale della porzione si aggiorna automaticamente."
+            else "Inserisci il peso effettivo o seleziona la porzione indicata.", color = Muted, fontSize = 12.sp)
+    }
+}
+
 private fun smartSourceLabel(source: String) = when(source) {
     "label" -> "Etichetta fotografata"
     "off" -> "Open Food Facts"
@@ -4248,6 +4416,7 @@ private fun smartSourceLabel(source: String) = when(source) {
 
 @Composable
 private fun SmartNutritionScreen(day: String, close: () -> Unit,
+    existing: NutritionScanRecord? = null, existingPortions: List<NutritionPortion> = emptyList(),
     save: (String, String, String, List<NutritionPortion>, String, Boolean) -> Boolean) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -4259,18 +4428,19 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var barcode by rememberSaveable { mutableStateOf("") }
-    var rows by remember { mutableStateOf<List<SmartIngredient>>(emptyList()) }
-    var review by remember { mutableStateOf(false) }
-    var title by remember { mutableStateOf("") }
-    var source by remember { mutableStateOf("manual") }
+    var rows by remember(existing?.id) { mutableStateOf(existingPortions.map { it.toSmartIngredient() }) }
+    var review by remember(existing?.id) { mutableStateOf(existing != null) }
+    var title by remember(existing?.id) { mutableStateOf(existing?.title.orEmpty()) }
+    var source by remember(existing?.id) { mutableStateOf(existing?.source ?: "manual") }
     var notes by remember { mutableStateOf("") }
-    var meal by rememberSaveable { mutableStateOf("Pranzo") }
+    var servingAmount by remember { mutableStateOf<Double?>(null) }
+    var meal by rememberSaveable(existing?.id) { mutableStateOf(existing?.meal ?: "Pranzo") }
     var favorite by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<SmartIngredient?>(null) }
     var confirmClose by remember { mutableStateOf(false) }
 
     fun clearDraft() {
-        rows = emptyList(); review = false; title = ""; notes = ""; source = "manual"; photo = null; status = ""; barcode = ""; favorite = false
+        rows = emptyList(); review = false; title = ""; notes = ""; source = "manual"; photo = null; status = ""; barcode = ""; favorite = false; servingAmount = null
     }
     fun finishResult(result: SmartResult) {
         if (result.source == "barcode_image") {
@@ -4279,12 +4449,14 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
                 else "Controlla le cifre riconosciute e premi Cerca prodotto."
             return
         }
-        rows = result.ingredients
         title = result.title.ifBlank { if (mode == "food") "Pasto da verificare" else "Alimento da verificare" }
-        notes = result.notes
         source = result.source
+        servingAmount = result.servingAmount
+        val labelNeedsRetry = source == "label" && result.ingredients.size != 1
+        rows = if (labelNeedsRetry) listOf(SmartIngredient(name = title)) else result.ingredients
+        notes = if (labelNeedsRetry) "La tabella non è stata riconosciuta come un solo prodotto. Riprova inquadrando la tabella, oppure trascrivi i valori per 100 g/ml." else result.notes
         review = true
-        status = if (rows.isEmpty()) "Nessun ingrediente riconosciuto. Puoi aggiungerlo manualmente." else ""
+        status = if (labelNeedsRetry) "Controlla la tabella nutrizionale." else if (rows.isEmpty()) "Nessun ingrediente riconosciuto. Puoi aggiungerlo manualmente." else ""
     }
     fun decodePhoto(uri: android.net.Uri, deleteAfter: java.io.File? = null) {
         busy = true; status = "Preparazione foto…"
@@ -4381,10 +4553,10 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { requestClose() }) { Icon(Icons.Default.ArrowBack, "Torna al diario", tint = Gold) }
                 Column(Modifier.weight(1f)) {
-                    Text("Smart Nutrition", color = White, fontWeight = FontWeight.Black, fontSize = 23.sp)
+                    Text(if (existing != null) "Modifica pasto" else "Smart Nutrition", color = White, fontWeight = FontWeight.Black, fontSize = 23.sp)
                     Text(day, color = Muted, fontSize = 12.sp)
                 }
-                IconButton(enabled = !busy, onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Configura servizio", tint = Gold) }
+                if (existing == null) IconButton(enabled = !busy, onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Configura servizio", tint = Gold) }
             }
         }
         if (busy || status.isNotBlank()) item {
@@ -4451,16 +4623,32 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
         } else {
             item {
                 ProCard(Modifier.fillMaxWidth()) {
-                    Text(smartSourceLabel(source), color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text((if (existing != null) "Origine: " else "") + smartSourceLabel(source), color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    if (existing != null) {
+                        val thumbnail = rememberScanThumbnail(existing.thumbnail)
+                        if (thumbnail != null) Image(thumbnail, "Foto salvata", Modifier.size(100.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
+                    }
                     photo?.let { bitmap -> Image(bitmap.asImageBitmap(), null,
                         Modifier.fillMaxWidth().heightIn(max = 190.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Fit) }
                     OutlinedTextField(title, { title = it.take(180) }, label = { Text("Nome del pasto / alimento") }, modifier = Modifier.fillMaxWidth())
                     if (notes.isNotBlank()) Text(notes, color = Muted, fontSize = 12.sp)
-                    Text("Controlla gli ingredienti, i valori per 100 g/ml e il peso effettivo prima di salvare.", color = Muted, fontSize = 13.sp)
+                    Text(if (source in listOf("label", "off")) "Controlla la tabella e indica la quantità consumata."
+                        else "Controlla gli ingredienti, i valori per 100 g/ml e il peso effettivo prima di salvare.", color = Muted, fontSize = 13.sp)
                 }
             }
-            item { NutritionTotalCard(valid.nutritionTotal(), valid.size, if (valid.size == rows.size) "Totale calcolato" else "Totale parziale · completa i dati") }
-            item { SectionHeading("Ingredienti", rows.size.toString() + " alimenti") }
+            val packagedProduct = if (source in listOf("label", "off")) rows.firstOrNull() else null
+            if (packagedProduct != null) item(key = "product-reference") {
+                SmartProductReference(packagedProduct, servingAmount,
+                    changeAmount = { amount -> rows = rows.map { if (it.id == packagedProduct.id) it.copy(amount = amount) else it } },
+                    edit = { editing = packagedProduct },
+                    readLabel = if (existing == null) ({ clearDraft(); mode = "label" }) else null)
+            }
+            item { NutritionTotalCard(valid.nutritionTotal(), valid.size, if (valid.size == rows.size) "Totale calcolato"
+                else if (packagedProduct != null) "Totale porzione · completa i dati" else "Totale parziale · completa i dati") }
+            if (valid.isNotEmpty() && valid.size == rows.size && nutritionEnergyMismatch(valid.nutritionTotal()))
+                item { NutritionConsistencyWarning(valid.nutritionTotal()) }
+            item { SectionHeading(if (packagedProduct != null) "Alimenti registrati" else "Ingredienti",
+                if (rows.size == 1) "1 alimento" else rows.size.toString() + " alimenti") }
             items(rows, key = { it.id }) { row ->
                 val portion = row.portion(meal)
                 ProCard(Modifier.fillMaxWidth()) {
@@ -4469,6 +4657,8 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
                             Text(row.name.ifBlank { "Ingrediente" }, color = White, fontWeight = FontWeight.Bold)
                             Text(if (portion != null) nutritionLabel(portion.amount) + " " + portion.food.unit + " · " + nutritionLabel(portion.values().kcal) + " kcal"
                                 else "Dati da completare", color = if (portion == null) Red else Muted, fontSize = 12.sp)
+                            if (portion != null && nutritionEnergyMismatch(portion.values()))
+                                Text("Verifica calorie e macro", color = Gold, fontSize = 11.sp)
                         }
                         IconButton(onClick = { editing = row }) { Icon(Icons.Default.Edit, "Correggi ingrediente", tint = Gold) }
                         IconButton(onClick = { rows = rows.filterNot { it.id == row.id } }) { Icon(Icons.Default.Delete, "Rimuovi ingrediente", tint = Muted) }
@@ -4486,14 +4676,15 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         mealNames.forEach { name -> ProChip(name, meal == name) { meal = name } }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (existing == null) Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = favorite, onCheckedChange = { favorite = it })
                         Text("Salva anche come piano riutilizzabile", color = White, fontSize = 13.sp)
                     }
-                    GoldButton("Salva nel diario", Icons.Default.Check, {
-                        if (save(title.trim(), meal, source, valid, smartThumbnail(photo), favorite)) close()
+                    GoldButton(if (existing != null) "Salva modifiche" else "Salva nel diario", Icons.Default.Check, {
+                        if (save(title.trim(), meal, source, valid, existing?.thumbnail ?: smartThumbnail(photo), favorite)) close()
                     }, Modifier.fillMaxWidth(), title.isNotBlank() && rows.isNotEmpty() && valid.size == rows.size)
-                    TextButton(onClick = { confirmClose = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Annulla acquisizione") }
+                    if (existing == null) TextButton(onClick = { clearDraft() }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Ripeti acquisizione") }
+                    TextButton(onClick = { confirmClose = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text(if (existing != null) "Annulla modifiche" else "Annulla acquisizione") }
                 }
             }
         }
@@ -4512,19 +4703,18 @@ private fun SmartNutritionScreen(day: String, close: () -> Unit,
         ctx.getSharedPreferences("bbpro", Context.MODE_PRIVATE).edit().remove("smart_url").remove("smart_token_enc").apply()
         config = SmartConfig(); showSettings = false
     })
-    if (confirmClose) AlertDialog(onDismissRequest = { confirmClose = false }, title = { Text("Uscire dall'acquisizione?") },
+    if (confirmClose) AlertDialog(onDismissRequest = { confirmClose = false }, title = { Text(if (existing != null) "Annullare le modifiche?" else "Uscire dall'acquisizione?") },
         text = { Text("La foto e le modifiche non salvate verranno scartate. Il diario già registrato resterà invariato.") },
         confirmButton = { TextButton(onClick = { confirmClose = false; close() }) { Text("Esci") } },
         dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("Continua") } })
 }
 
 @Composable
-private fun SmartScanCard(record: NutritionScanRecord, portions: List<NutritionPortion>) {
-    if (portions.isEmpty()) return
-    val thumb = remember(record.thumbnail) {
+private fun rememberScanThumbnail(thumbnail: String): androidx.compose.ui.graphics.ImageBitmap? =
+    remember(thumbnail) {
         runCatching {
-            if (record.thumbnail.isBlank()) null else {
-                val bytes = smartDecode(record.thumbnail)
+            if (thumbnail.isBlank()) null else {
+                val bytes = smartDecode(thumbnail)
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                 if (opts.outWidth !in 1..240 || opts.outHeight !in 1..240) null
@@ -4532,7 +4722,12 @@ private fun SmartScanCard(record: NutritionScanRecord, portions: List<NutritionP
             }
         }.getOrNull()
     }
-    ProCard(Modifier.fillMaxWidth()) {
+@Composable
+private fun SmartScanCard(record: NutritionScanRecord, portions: List<NutritionPortion>,
+    edit: () -> Unit, remove: () -> Unit) {
+    if (portions.isEmpty()) return
+    val thumb = rememberScanThumbnail(record.thumbnail)
+    ProCard(Modifier.fillMaxWidth().clickable(onClick = edit)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (thumb != null) {
                 Image(thumb, null, Modifier.size(66.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
@@ -4548,6 +4743,14 @@ private fun SmartScanCard(record: NutritionScanRecord, portions: List<NutritionP
         val total = portions.nutritionTotal()
         Text("P " + nutritionLabel(total.protein) + " g · C " + nutritionLabel(total.carbs) + " g · G " +
             nutritionLabel(total.fat) + " g", fontSize = 12.sp, color = Muted)
-        Text("Modifica le singole quantità nella sezione " + record.meal + ".", color = Muted, fontSize = 11.sp)
+        if (nutritionEnergyMismatch(total) || portions.any { nutritionEnergyMismatch(it.values()) })
+            Text("Verifica calorie e macro", color = Gold, fontSize = 11.sp)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = edit, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.Edit, null, tint = Gold, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(6.dp)); Text("Modifica pasto")
+            }
+            IconButton(onClick = remove) { Icon(Icons.Default.Delete, "Elimina " + record.title, tint = Red) }
+        }
     }
 }
